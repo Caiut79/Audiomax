@@ -5,3 +5,8 @@ dist
 .trae
 .log
 .figma
+
+# App desktop (Electron): installer e build locale non fanno parte del deploy web
+desktop
+**/*.dmg
+**/*.exe
