@@ -345,6 +345,7 @@ export class AudiomaxDataService {
   private localPersistTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPersistedState: string | null = null;
   private lastPersistedState = '';
+  private remoteRefreshTimer: ReturnType<typeof setInterval> | null = null;
   /** Flag che indica se una push al server LAN è in corso (evita richieste concorrenti) */
   private isPushing = false;
   /** Ultimo stato serializzato in attesa di essere pushato (sostituito dal più recente) */
@@ -718,6 +719,19 @@ export class AudiomaxDataService {
         console.error('[AudiomaxDataService] loadRemoteState fallito:', err);
         this.supabase.connectionState.set('error');
       });
+
+      // Quando il consenso viene confermato da un altro dispositivo (es. iPhone),
+      // il gestionale desktop deve recepire il nuovo stato senza refresh manuale.
+      if (typeof window !== 'undefined' && !this.remoteRefreshTimer) {
+        this.remoteRefreshTimer = window.setInterval(() => {
+          if (document.visibilityState !== 'visible') {
+            return;
+          }
+          void this.loadRemoteState().catch((err) => {
+            console.error('[AudiomaxDataService] refresh remoto fallito:', err);
+          });
+        }, 12000);
+      }
     }
   }
 
@@ -736,6 +750,58 @@ export class AudiomaxDataService {
   updateClient(record: ClientRecord): void {
     this.clients.update((items) => items.map((item) => (item.id === record.id ? record : item)));
     this.queueRemoteSync('client', record);
+  }
+
+  /**
+   * Salva un contatto attendendo la persistenza remota su Supabase.
+   * La pagina pubblica privacy usa questo metodo perché, se il cliente apre il
+   * link da iPhone, il browser può chiudere la pagina subito dopo la conferma:
+   * in quel caso un sync "fire-and-forget" rischia di non completarsi.
+   */
+  async saveClientAndWait(record: ClientRecord): Promise<void> {
+    const exists = this.clients().some((item) => item.id === record.id);
+    this.clients.update((items) =>
+      exists ? items.map((item) => (item.id === record.id ? record : item)) : [record, ...items],
+    );
+
+    await this.saveRemoteRecord('client', record);
+  }
+
+  /**
+   * Ricarica lo stato remoto su richiesta. Utile quando un altro dispositivo
+   * aggiorna Supabase e il gestionale aperto deve recepire il nuovo stato.
+   */
+  async refreshRemoteState(): Promise<void> {
+    if (!this.supabase.isConfigured) {
+      return;
+    }
+    await this.loadRemoteState();
+  }
+
+  /**
+   * Recupera un singolo contatto direttamente da Supabase senza sessione.
+   * Serve alla pagina pubblica dei consensi: il cliente apre il link da un
+   * dispositivo diverso dal gestionale, dove i dati locali non sono presenti.
+   */
+  async fetchClientForPublicConsent(clientId: string): Promise<ClientRecord | null> {
+    const client = this.supabase.client;
+    if (!client || !clientId) {
+      return null;
+    }
+
+    const { data, error } = await client
+      .from(supabaseConfig.tables.clients)
+      .select(
+        'id, name, phone, email, city, address, segment, preferred_contact, notes, favorite_brands, last_contact, status, privacy_profile',
+      )
+      .eq('id', clientId)
+      .maybeSingle();
+
+    if (error || !data) {
+      return null;
+    }
+
+    return this.mapClientRow(data as ClientRow);
   }
 
   deleteClient(id: string): void {

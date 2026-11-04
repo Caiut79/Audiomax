@@ -4,7 +4,16 @@ export interface ClientRecord {
   phone: string;
   email: string;
   city: string;
+  /** Indirizzo completo già composto, usato per visualizzazione e stampe. */
   address: string;
+  /**
+   * Componenti strutturate dell'indirizzo. Sono opzionali per non invalidare
+   * i contatti storici creati quando l'indirizzo era un campo unico.
+   */
+  street?: string;
+  streetNumber?: string;
+  postalCode?: string;
+  province?: string;
   segment: string;
   preferredContact: 'telefono' | 'email' | 'whatsapp';
   notes: string;
@@ -30,7 +39,9 @@ export interface ClientPrivacyAuditRecord {
   | 'cliente-creato'
   | 'link-generato'
   | 'consenso-confermato'
-  | 'consenso-revocato';
+  | 'consenso-revocato'
+  // Documento privacy firmato allegato manualmente alla scheda contatto.
+  | 'documento-allegato';
   detail: string;
   operator: string;
   channel: 'cassa' | 'crm' | 'agenda' | 'link-remoto';
@@ -44,11 +55,24 @@ export interface ClientPrivacyArchiveRecord {
   | 'consenso-remoto'
   | 'conferma-consenso'
   | 'revoca-consenso'
-  | 'scheda-cliente';
+  | 'scheda-cliente'
+  // Documento PDF del consenso generato e firmato dal cliente via link remoto.
+  | 'consenso-firmato'
+  // Scansione/foto del documento firmato a mano in negozio.
+  | 'scansione-firmata';
   title: string;
   status: 'bozza' | 'registrato' | 'inviato' | 'confermato' | 'revocato';
   channel: 'cassa' | 'crm' | 'agenda' | 'link-remoto';
+  /**
+   * Contenuto del documento: URL assoluto oppure data URL (base64) per i file
+   * caricati/generati e conservati direttamente nel gestionale.
+   */
   url: string | null;
+  /** Metadati del file, valorizzati solo per i documenti allegati. */
+  fileName?: string;
+  mimeType?: string;
+  /** Modalità di firma usata dal cliente sul link remoto. */
+  signatureMode?: 'disegnata' | 'automatica' | 'cartacea';
   createdAt: string;
 }
 
@@ -77,6 +101,43 @@ export interface ClientPrivacyProfile {
   audit: ClientPrivacyAuditRecord[];
   archive: ClientPrivacyArchiveRecord[];
   billingProfile?: ClientBillingProfile;
+}
+
+/**
+ * Stato d'uso del contatto derivato dall'autorizzazione privacy raccolta.
+ * - `effettivo`: privacy già acquisita (firma in negozio oppure conferma dal link).
+ * - `in-attesa`: link privacy inviato, il cliente non ha ancora confermato.
+ * - `revocato`: il cliente ha revocato i consensi.
+ */
+export type ClientAuthorizationState = 'effettivo' | 'in-attesa' | 'revocato';
+
+/**
+ * Determina in modo deterministico se un contatto può essere usato nelle
+ * operazioni (cassa, preventivi, ticket, DDT) a partire dallo stato privacy.
+ * La firma in negozio rende il contatto subito effettivo, mentre il link
+ * remoto lo lascia in attesa finché il cliente non conferma.
+ */
+export function resolveClientAuthorization(
+  profile?: ClientPrivacyProfile | null,
+): ClientAuthorizationState {
+  if (!profile) {
+    return 'effettivo';
+  }
+
+  if (profile.remoteConsentStatus === 'revocato') {
+    return 'revocato';
+  }
+
+  if (profile.remoteConsentStatus === 'completato' || profile.remoteConsentStatus === 'non-inviato') {
+    return 'effettivo';
+  }
+
+  // Link remoto mai predisposto: il consenso è stato raccolto in negozio.
+  if (!profile.remoteConsentUrl) {
+    return 'effettivo';
+  }
+
+  return 'in-attesa';
 }
 
 export interface QuoteRecord {
@@ -614,6 +675,40 @@ export interface EmployeeAttendanceRecord {
  */
 export type FiscalRegime = 'ordinario' | 'forfettario';
 
+/** Modalità di autenticazione SMTP supportata dal provider email. */
+export type EmailDeliveryAuthMode = 'password' | 'oauth';
+/** Raggruppamento usato per organizzare i preset dei provider SMTP. */
+export type EmailDeliveryCountryGroup = 'italia' | 'internazionale' | 'custom';
+/** Tipologia di template email riutilizzabile dal gestionale. */
+export type EmailTemplateKind = 'preventivo' | 'ore-buste-paga' | 'generico';
+
+/** Template email salvato nelle impostazioni aziendali. */
+export interface EmailTemplateRecord {
+  id: string;
+  kind: EmailTemplateKind;
+  name: string;
+  subject: string;
+  body: string;
+}
+
+/** Configurazione del mittente email aziendale e dei relativi template. */
+export interface EmailDeliverySettings {
+  enabled: boolean;
+  providerCode: string;
+  providerLabel: string;
+  countryGroup: EmailDeliveryCountryGroup;
+  authMode: EmailDeliveryAuthMode;
+  senderName: string;
+  senderEmail: string;
+  replyToEmail: string;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUsername: string;
+  smtpPassword: string;
+  templates: EmailTemplateRecord[];
+}
+
 export interface CompanyProfileRecord {
   legalName: string;
   vatNumber: string;
@@ -628,6 +723,11 @@ export interface CompanyProfileRecord {
   phone: string;
   email: string;
   website: string;
+  /**
+   * URL pubblico del gestionale (es. https://app.audiomax.it). Serve a generare
+   * link privacy assoluti e raggiungibili dal cliente, non solo in locale.
+   */
+  publicBaseUrl: string;
   iban: string;
   invoiceFooterNote: string;
   invoiceTransmission: InvoiceTransmissionSettings;
@@ -635,6 +735,8 @@ export interface CompanyProfileRecord {
   fiscalRegime: FiscalRegime;
   /** Aliquota IVA predefinita per le nuove righe di vendita (ignorata se il regime è esente). */
   defaultVatRate: number;
+  /** Configurazione del mittente email e dei template usati dal gestionale. */
+  emailDelivery: EmailDeliverySettings;
   logoUrl?: string | null;
   letterheadFont?: string;
   letterheadColor?: string;
@@ -1021,6 +1123,7 @@ export const initialAudiomaxState: AudiomaxState = {
     phone: '',
     email: '',
     website: '',
+    publicBaseUrl: '',
     iban: '',
     invoiceFooterNote: '',
     invoiceTransmission: {
@@ -1036,6 +1139,54 @@ export const initialAudiomaxState: AudiomaxState = {
     // Regime ordinario + IVA 22% come default Italia.
     fiscalRegime: 'ordinario',
     defaultVatRate: 22,
+    // Mittente email e template predefiniti (disattivati finché non si configura l'SMTP).
+    emailDelivery: {
+      enabled: false,
+      providerCode: 'gmail',
+      providerLabel: 'Gmail',
+      countryGroup: 'internazionale',
+      authMode: 'password',
+      senderName: '',
+      senderEmail: '',
+      replyToEmail: '',
+      smtpHost: 'smtp.gmail.com',
+      smtpPort: 587,
+      smtpSecure: false,
+      smtpUsername: '',
+      smtpPassword: '',
+      templates: [
+        {
+          id: 'tpl-preventivo',
+          kind: 'preventivo',
+          name: 'Preventivo',
+          subject: 'Preventivo {{numero_preventivo}} · {{ragione_sociale}}',
+          body:
+            'Gentile {{cliente}},\n\n' +
+            'in allegato trovi il riepilogo del preventivo {{numero_preventivo}} per un totale di {{totale_preventivo}}.\n\n' +
+            'Il preventivo è valido fino al {{scadenza_preventivo}}.\n\n' +
+            'Restiamo a disposizione per qualsiasi chiarimento.\n\n' +
+            'Cordiali saluti,\n{{ragione_sociale}}',
+        },
+        {
+          id: 'tpl-ore-buste-paga',
+          kind: 'ore-buste-paga',
+          name: 'Ore · buste paga',
+          subject: 'Ore dipendenti {{mese_esteso}} {{anno}} ({{mese}}/{{anno}})',
+          body:
+            'Buongiorno,\n\n' +
+            'in allegato invio il riepilogo delle ore del mese di {{mese_esteso}} {{anno}} ({{mese}}/{{anno}}).\n\n' +
+            'Resto a disposizione per eventuali chiarimenti.\n\n' +
+            'Cordiali saluti,\n{{ragione_sociale}}',
+        },
+        {
+          id: 'tpl-generico',
+          kind: 'generico',
+          name: 'Generico',
+          subject: '{{ragione_sociale}}',
+          body: 'Buongiorno,\n\n\n\nCordiali saluti,\n{{ragione_sociale}}',
+        },
+      ],
+    },
     letterheadFont: 'Inter, sans-serif',
     letterheadColor: '#182233',
   },

@@ -1014,6 +1014,28 @@
   justify-self: start;
 }
 
+// Campi indirizzo: larghezze proporzionate al contenuto (evita campi "full-width").
+.op-form-pro .form-grid>label.address-number {
+  width: min(100%, 7rem);
+}
+
+.op-form-pro .form-grid>label.address-cap {
+  width: min(100%, 8rem);
+}
+
+.op-form-pro .form-grid>label.address-province {
+  width: min(100%, 6rem);
+}
+
+// Testo di supporto sotto i campi (es. suggerimento CAP / URL pubblico).
+.field-hint {
+  display: block;
+  margin-top: 0.2rem;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+
 .op-form-pro .form-grid>.wide-field textarea,
 .op-form-pro>.wide-field textarea {
   width: 100%;
@@ -6926,6 +6948,15 @@
       var(--shadow-inset-top),
       0 8px 16px -10px color-mix(in srgb, var(--accent) 34%, transparent);
   }
+
+  // Chip disattivato (es. canale Email privacy non ancora disponibile).
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+    filter: grayscale(0.4);
+    box-shadow: none;
+    transform: none;
+  }
 }
 
 // ─── Empty State ───
@@ -8269,6 +8300,42 @@
   color: var(--danger);
 }
 
+/* Stato autorizzazione privacy del contatto: in attesa dal link oppure revocato. */
+.client-auth-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.14rem 0.5rem;
+  border-radius: var(--radius-full);
+  background:
+    linear-gradient(180deg, color-mix(in srgb, #ffffff 22%, transparent), transparent 76%),
+    var(--warning-bg, transparent);
+  color: var(--warning);
+  border: 1px solid var(--warning-border);
+  font-size: 0.66rem;
+  font-weight: 800;
+  white-space: nowrap;
+  box-shadow: var(--shadow-inset-top);
+
+  &::before {
+    content: '🕒';
+    font-size: 0.66rem;
+    line-height: 1;
+  }
+}
+
+.client-auth-badge.danger {
+  background:
+    linear-gradient(180deg, color-mix(in srgb, #ffffff 22%, transparent), transparent 76%),
+    var(--danger-bg, transparent);
+  color: var(--danger);
+  border-color: var(--danger-border);
+
+  &::before {
+    content: '⛔';
+  }
+}
+
 .pos-pending-block {
   margin-top: 1rem;
 }
@@ -8374,6 +8441,44 @@
 
 .pos-check-row input {
   margin-top: 0.15rem;
+}
+
+/* L'informativa privacy è obbligatoria: evidenziata con bordo e fondo tinti. */
+.pos-check-row.obbligatorio {
+  padding: 0.5rem 0.6rem;
+  border-radius: 0.7rem;
+  background: rgba(37, 99, 235, 0.08);
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* Canale WhatsApp: i consensi si raccolgono online, nessuna spunta manuale. */
+.privacy-manual-note {
+  padding: 0.7rem 0.8rem;
+  border-radius: 0.85rem;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  font-size: 0.78rem;
+}
+
+/* Area di caricamento della scansione/foto della firma raccolta in negozio. */
+.privacy-upload-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.privacy-upload-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  cursor: pointer;
+}
+
+.privacy-upload-row .text-muted {
+  font-size: 0.75rem;
 }
 
 .pos-inline-label-full {

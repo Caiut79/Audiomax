@@ -5,6 +5,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as http from 'node:http';
 import { fileURLToPath } from 'node:url';
+import nodemailer from 'nodemailer';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const stateFile = path.join(__dirname, '.audiomax-state.json');
@@ -57,13 +58,102 @@ function mergeCashOperators(existingOps, incomingOps) {
     });
 }
 
-const server = http.createServer((req, res) => {
-    // Gestisce solo /api/state
-    if (!req.url || !req.url.startsWith('/api/state')) {
-        sendJson(res, 404, { error: 'Not found' });
+/**
+ * Converte un testo semplice in HTML mantenendo gli a-capo, così l'email
+ * risulta leggibile anche nei client di posta che interpretano l'HTML.
+ */
+function testoAHtml(testo) {
+    const esc = String(testo || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    return `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;white-space:pre-wrap;">${esc}</div>`;
+}
+
+/**
+ * Invia un'email reale tramite SMTP usando la configurazione salvata nel
+ * gestionale (Impostazioni → Email). Il frontend chiama questo endpoint su
+ * POST /api/send-email quando "Abilita email dal gestionale" è attivo.
+ */
+async function handleSendEmail(req, res) {
+    if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Metodo non consentito' });
         return;
     }
 
+    let body = '';
+    req.on('data', (chunk) => {
+        body += chunk;
+    });
+    req.on('end', async () => {
+        let payload;
+        try {
+            payload = JSON.parse(body || '{}');
+        } catch {
+            sendJson(res, 400, { ok: false, error: 'JSON non valido' });
+            return;
+        }
+
+        // Estrae e valida la configurazione SMTP ricevuta dal gestionale
+        const smtp = payload.smtp || {};
+        const host = String(smtp.host || '').trim();
+        const port = Number(smtp.port) || 0;
+        const username = String(smtp.username || '').trim();
+        const password = String(smtp.password || '');
+
+        if (!host || !port || !username || !password) {
+            sendJson(res, 400, {
+                ok: false,
+                error: 'Configurazione SMTP incompleta: host, porta, utente e password sono obbligatori.',
+            });
+            return;
+        }
+
+        const to = String(payload.to || '').trim();
+        if (!to) {
+            sendJson(res, 400, { ok: false, error: 'Destinatario mancante.' });
+            return;
+        }
+
+        const fromEmail = String(payload.fromEmail || '').trim() || username;
+        const fromName = String(payload.fromName || '').trim();
+        const replyTo = String(payload.replyTo || '').trim();
+        const testo = String(payload.body || '');
+
+        try {
+            const transporter = nodemailer.createTransport({
+                host,
+                port,
+                secure: smtp.secure === true || port === 465,
+                auth: { user: username, pass: password },
+                connectionTimeout: 15000,
+                greetingTimeout: 10000,
+                socketTimeout: 20000,
+            });
+
+            const info = await transporter.sendMail({
+                from: fromName ? `"${fromName}" <${fromEmail}>` : fromEmail,
+                to,
+                replyTo: replyTo || undefined,
+                subject: String(payload.subject || '').trim() || '(senza oggetto)',
+                text: testo,
+                html: payload.html ? String(payload.html) : testoAHtml(testo),
+            });
+
+            console.log(`Email inviata a ${to} (messageId: ${info.messageId})`);
+            sendJson(res, 200, { ok: true, messageId: info.messageId });
+        } catch (error) {
+            const messaggio = error && error.message ? error.message : 'Invio non riuscito.';
+            console.error('Errore invio email:', messaggio);
+            sendJson(res, 502, { ok: false, error: messaggio });
+        }
+    });
+}
+
+const server = http.createServer((req, res) => {
+    const url = req.url || '';
+
+    // Preflight CORS comune a tutti gli endpoint /api
     if (req.method === 'OPTIONS') {
         res.writeHead(204, {
             'Access-Control-Allow-Origin': '*',
@@ -71,6 +161,18 @@ const server = http.createServer((req, res) => {
             'Access-Control-Allow-Headers': 'Content-Type',
         });
         res.end();
+        return;
+    }
+
+    // Invio email reale via SMTP
+    if (url.startsWith('/api/send-email')) {
+        void handleSendEmail(req, res);
+        return;
+    }
+
+    // Gestisce solo /api/state
+    if (!url.startsWith('/api/state')) {
+        sendJson(res, 404, { error: 'Not found' });
         return;
     }
 
@@ -127,4 +229,5 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, '0.0.0.0', () => {
     console.log(`State sync server in ascolto su http://0.0.0.0:${PORT}/api/state`);
+    console.log(`Invio email SMTP disponibile su http://0.0.0.0:${PORT}/api/send-email`);
 });

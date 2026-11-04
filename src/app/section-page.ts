@@ -29,6 +29,8 @@ import { EpScannerService } from './ep-scanner.service';
 import { crmModuleContent } from './crm-module-content';
 import { FormDraftService } from './form-draft.service';
 import { PrivacyDispatchService } from './privacy-dispatch.service';
+import { CapComune, CapLookupService, ComuneCapMatch } from './cap-lookup.service';
+import { CompressedFile, PrivacyDocumentService } from './privacy-document.service';
 import { UiDialogDirective } from './ui-dialog.directive';
 import {
   AppointmentRecord,
@@ -42,6 +44,10 @@ import {
   ClientBillingProfile,
   ClientRecord,
   CompanyProfileRecord,
+  EmailDeliveryAuthMode,
+  EmailDeliveryCountryGroup,
+  EmailTemplateKind,
+  EmailTemplateRecord,
   EmployeeAttendanceRecord,
   EmployeeLeaveRecord,
   ExpenseRecord,
@@ -67,6 +73,8 @@ import {
   PendingServiceRecord,
   WarehouseOrderRecord,
   createClientPrivacyProfile,
+  resolveClientAuthorization,
+  ClientAuthorizationState,
 } from './crm-runtime-data';
 import { crmSections } from './crm-sections';
 
@@ -216,6 +224,18 @@ interface AuditRegisterEntry {
   /** true se l'operazione è stata fatta fuori scontrino. */
   offReceipt: boolean;
   tone: 'info' | 'success' | 'warning' | 'neutral';
+}
+
+/** Provider email preconfigurato disponibile in Impostazioni → Email. */
+interface EmailProviderPreset {
+  code: string;
+  label: string;
+  countryGroup: EmailDeliveryCountryGroup;
+  authMode: EmailDeliveryAuthMode;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  note: string;
 }
 
 interface EmployeeShiftDraft {
@@ -560,6 +580,10 @@ export class SectionPageComponent {
   private readonly destroyRef = inject(DestroyRef);
   private readonly formDrafts = inject(FormDraftService);
   private readonly privacyDispatch = inject(PrivacyDispatchService);
+  // Ricerca offline CAP -> comune/provincia per l'autocompletamento indirizzo.
+  private readonly capLookup = inject(CapLookupService);
+  // Generazione PDF consenso e compressione dei documenti privacy allegati.
+  private readonly privacyDocs = inject(PrivacyDocumentService);
   // ✅ Fix ISS-29: uso BrowserStorageService centralizzato (già fornito SSR-safe)
   // invece di localStorage diretto in 4 punti del component.
   private readonly storage = inject(BrowserStorageService);
@@ -723,7 +747,6 @@ export class SectionPageComponent {
     return 'tag-ass tag-ass-m';
   }
 
-  protected readonly privacyBaseUrlOverride = this.privacyDispatch.baseUrlOverride;
   protected readonly selectedClientId = signal<string | null>(null);
   protected readonly selectedSupplierId = signal<string | null>(null);
   protected readonly selectedQuoteId = signal<string | null>(null);
@@ -1486,6 +1509,7 @@ export class SectionPageComponent {
     { key: 'pagamenti', label: 'Pagamenti', icon: '💳' },
     { key: 'orari-negozio', label: 'Orari Negozio', icon: '🏪' },
     { key: 'fiscale', label: 'Fiscale', icon: '🧾' },
+    { key: 'email', label: 'Email', icon: '✉️' },
     { key: 'preferenze', label: 'Preferenze', icon: '⚙️' },
   ] as const;
   /**
@@ -7896,7 +7920,11 @@ export class SectionPageComponent {
     // ✅ Fix ISS-06: validatore email standard Angular
     email: ['', [Validators.email]],
     city: [''],
-    address: [''],
+    // Indirizzo suddiviso: via, numero civico, CAP e provincia.
+    street: [''],
+    streetNumber: [''],
+    postalCode: ['', [Validators.pattern(/^[0-9]{5}$/)]],
+    province: ['', [Validators.pattern(/^[A-Za-z]{2}$/)]],
     segment: [''],
     preferredContact: this.formBuilder.nonNullable.control<ClientRecord['preferredContact']>(
       'telefono',
@@ -10042,6 +10070,11 @@ export class SectionPageComponent {
   }
 
   protected ddtSelectClient(client: ClientRecord): void {
+    // Il contatto resta bloccato finché il cliente non conferma la privacy.
+    if (this.blockUnauthorizedClient(client, 'DDT')) {
+      return;
+    }
+
     const billing = client.privacyProfile.billingProfile;
     this.ddtForm.patchValue({
       clientSearch: client.name,
@@ -13107,15 +13140,6 @@ ${paymentXml}
     });
   }
 
-  protected updatePrivacyBaseUrlOverride(event: Event): void {
-    const target = event.target as HTMLInputElement | null;
-    this.privacyDispatch.updateBaseUrlOverride(target?.value ?? '');
-  }
-
-  protected resetPrivacyBaseUrlOverride(): void {
-    this.privacyDispatch.resetBaseUrlOverride();
-  }
-
   private applyCashHandoffFromNavigation(): void {
     const sectionId = (this.route.snapshot?.data as { sectionId?: string } | null)?.sectionId;
     if (sectionId !== 'cassa') {
@@ -13233,16 +13257,32 @@ ${paymentXml}
       return;
     }
 
+    // La privacy obbligatoria è condizione necessaria per conservare i dati sul
+    // gestionale. Con il canale "Firma in negozio" lo staff deve confermarla
+    // manualmente; con il link WhatsApp il consenso viene raccolto online dal
+    // cliente subito dopo il salvataggio della scheda.
+    if (this.cashPrivacyDispatchChannel() === 'firma' && !this.cashPrivacyNoticeAcknowledged()) {
+      this.pushToast('Spunta l’informativa privacy obbligatoria prima di salvare il contatto.', 'error');
+      return;
+    }
+
     const fallbackEmail = `${normalizedName
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '.')}.${Date.now()}@crm.local`;
+    // L'indirizzo salvato è sempre la composizione dei campi strutturati, così
+    // resta un'unica stringa leggibile per stampe e documenti.
+    const indirizzoComposto = this.composeClientAddress(clientData);
     const normalizedPayload = {
       ...clientData,
       name: normalizedName,
       phone: clientData.phone.trim() || 'Non indicato',
       email: clientData.email.trim() || fallbackEmail,
       city: clientData.city.trim() || 'Non indicata',
-      address: clientData.address.trim() || 'Non indicato',
+      street: clientData.street.trim(),
+      streetNumber: clientData.streetNumber.trim(),
+      postalCode: clientData.postalCode.trim(),
+      province: clientData.province.trim().toUpperCase(),
+      address: indirizzoComposto || 'Non indicato',
       segment: clientData.segment.trim() || (kind === 'azienda' ? 'Azienda' : 'Cliente'),
     };
 
@@ -13275,9 +13315,8 @@ ${paymentXml}
       this.data.updateClient(updatedClient);
       this.selectedClientId.set(this.editingClientId());
 
-      if (this.cashPrivacyDispatchChannel() !== 'firma') {
-        this.dispatchCashPrivacyConsent(updatedClient);
-      }
+      // Il canale "firma" genera il documento A4, gli altri inviano il link.
+      this.dispatchCashPrivacyConsent(updatedClient);
       handledClient = updatedClient;
     } else {
       const newPrivacyProfile = this.buildCashPrivacyProfile({
@@ -13309,14 +13348,30 @@ ${paymentXml}
       }
 
       this.selectedClientId.set(updatedClient.id);
-      if (this.cashPrivacyDispatchChannel() !== 'firma') {
-        this.dispatchCashPrivacyConsent(updatedClient);
-      }
+      // Il canale "firma" genera il documento A4, gli altri inviano il link.
+      this.dispatchCashPrivacyConsent(updatedClient);
       handledClient = updatedClient;
+    }
+
+    // Documento firmato scelto nel form: viene registrato sull'archivio privacy
+    // del contatto appena creato/aggiornato.
+    const documentoFirma = this.firmaDocumentoPendente();
+    if (handledClient && documentoFirma) {
+      this.salvaDocumentoPrivacy(handledClient, documentoFirma, 'Documento firmato in negozio');
+      this.firmaDocumentoPendente.set(null);
     }
 
     if (handledClient) {
       this.applyTicketClientHandoff(handledClient);
+    }
+
+    // Con il link WhatsApp il contatto resta salvato ma non autorizzato finché
+    // il cliente non conferma la privacy; con la firma in negozio è subito attivo.
+    if (handledClient && !this.isClientAuthorized(handledClient)) {
+      this.pushToast(
+        'Contatto salvato ma non autorizzato: sarà utilizzabile dopo la conferma del link privacy.',
+        'error',
+      );
     }
 
     this.clearFormDraft('client');
@@ -16283,6 +16338,110 @@ ${paymentXml}
    */
   private readonly companyProfileDraftPatch = signal<Partial<CompanyProfileRecord> | null>(null);
 
+  /** Preset provider email per velocizzare la configurazione del mittente aziendale. */
+  protected readonly EMAIL_PROVIDER_PRESETS: ReadonlyArray<EmailProviderPreset> = [
+    {
+      code: 'gmail',
+      label: 'Gmail',
+      countryGroup: 'internazionale',
+      authMode: 'password',
+      smtpHost: 'smtp.gmail.com',
+      smtpPort: 587,
+      smtpSecure: false,
+      note: 'Usa una password per app Google se hai la verifica in due passaggi attiva.',
+    },
+    {
+      code: 'outlook',
+      label: 'Outlook / Hotmail',
+      countryGroup: 'internazionale',
+      authMode: 'password',
+      smtpHost: 'smtp.office365.com',
+      smtpPort: 587,
+      smtpSecure: false,
+      note: 'Compatibile con account Microsoft personali e business standard.',
+    },
+    {
+      code: 'yahoo',
+      label: 'Yahoo Mail',
+      countryGroup: 'internazionale',
+      authMode: 'password',
+      smtpHost: 'smtp.mail.yahoo.com',
+      smtpPort: 465,
+      smtpSecure: true,
+      note: 'Di solito richiede una password per app dedicata.',
+    },
+    {
+      code: 'icloud',
+      label: 'iCloud Mail',
+      countryGroup: 'internazionale',
+      authMode: 'password',
+      smtpHost: 'smtp.mail.me.com',
+      smtpPort: 587,
+      smtpSecure: false,
+      note: 'Per Apple Mail conviene usare una password per app Apple ID.',
+    },
+    {
+      code: 'libero',
+      label: 'Libero Mail',
+      countryGroup: 'italia',
+      authMode: 'password',
+      smtpHost: 'smtp.libero.it',
+      smtpPort: 465,
+      smtpSecure: true,
+      note: 'Preset SMTP Libero standard.',
+    },
+    {
+      code: 'tiscali',
+      label: 'Tiscali Mail',
+      countryGroup: 'italia',
+      authMode: 'password',
+      smtpHost: 'smtp.tiscali.it',
+      smtpPort: 465,
+      smtpSecure: true,
+      note: 'Preset SMTP Tiscali standard.',
+    },
+    {
+      code: 'alice-tim',
+      label: 'Alice / TIM Mail',
+      countryGroup: 'italia',
+      authMode: 'password',
+      smtpHost: 'out.alice.it',
+      smtpPort: 465,
+      smtpSecure: true,
+      note: 'Preset SMTP TIM/Alice più comune.',
+    },
+    {
+      code: 'aruba',
+      label: 'Aruba Mail',
+      countryGroup: 'italia',
+      authMode: 'password',
+      smtpHost: 'smtps.aruba.it',
+      smtpPort: 465,
+      smtpSecure: true,
+      note: 'Adatto anche a molte caselle dominio personalizzato su Aruba.',
+    },
+    {
+      code: 'register',
+      label: 'Register.it',
+      countryGroup: 'italia',
+      authMode: 'password',
+      smtpHost: 'smtp.register.it',
+      smtpPort: 465,
+      smtpSecure: true,
+      note: 'Preset SMTP Register.it standard.',
+    },
+    {
+      code: 'custom',
+      label: 'Custom SMTP',
+      countryGroup: 'custom',
+      authMode: 'password',
+      smtpHost: '',
+      smtpPort: 587,
+      smtpSecure: false,
+      note: 'Per provider non presenti in elenco o domini aziendali personalizzati.',
+    },
+  ];
+
   /** Profilo azienda mostrato nei form: dati salvati + eventuali modifiche in sospeso. */
   protected readonly companyProfileDraft = computed<CompanyProfileRecord>(() => {
     const saved = this.data.companyProfile();
@@ -16295,6 +16454,7 @@ ${paymentXml}
     return {
       ...saved,
       ...patch,
+      emailDelivery: patch.emailDelivery ?? saved.emailDelivery,
       invoiceTransmission: patch.invoiceTransmission ?? saved.invoiceTransmission,
     };
   });
@@ -16361,6 +16521,442 @@ ${paymentXml}
     });
   }
 
+  /** Provider email raggruppati per nazione/ambito per una selezione più rapida. */
+  protected readonly emailProviderGroups = computed<
+    ReadonlyArray<{ key: EmailDeliveryCountryGroup; label: string; items: ReadonlyArray<EmailProviderPreset> }>
+  >(() => [
+    {
+      key: 'italia',
+      label: 'Provider italiani',
+      items: this.EMAIL_PROVIDER_PRESETS.filter((item) => item.countryGroup === 'italia'),
+    },
+    {
+      key: 'internazionale',
+      label: 'Provider internazionali',
+      items: this.EMAIL_PROVIDER_PRESETS.filter((item) => item.countryGroup === 'internazionale'),
+    },
+    {
+      key: 'custom',
+      label: 'Custom',
+      items: this.EMAIL_PROVIDER_PRESETS.filter((item) => item.countryGroup === 'custom'),
+    },
+  ]);
+
+  protected selectEmailProviderPreset(code: string): void {
+    const preset = this.EMAIL_PROVIDER_PRESETS.find((item) => item.code === code);
+    if (!preset) return;
+    const draft = this.companyProfileDraft();
+    this.patchCompanyProfile({
+      emailDelivery: {
+        ...draft.emailDelivery,
+        providerCode: preset.code,
+        providerLabel: preset.label,
+        countryGroup: preset.countryGroup,
+        authMode: preset.authMode,
+        smtpHost: preset.smtpHost,
+        smtpPort: preset.smtpPort,
+        smtpSecure: preset.smtpSecure,
+        senderName: draft.emailDelivery.senderName || draft.legalName || '',
+        senderEmail: draft.emailDelivery.senderEmail || draft.email || '',
+        smtpUsername: draft.emailDelivery.smtpUsername || draft.emailDelivery.senderEmail || draft.email || '',
+      },
+    });
+  }
+
+  protected updateEmailDeliverySetting(
+    field: keyof CompanyProfileRecord['emailDelivery'],
+    event: Event,
+  ): void {
+    const target = event.target as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null;
+    if (!target) return;
+    this.patchCompanyProfile({
+      emailDelivery: {
+        ...this.companyProfileDraft().emailDelivery,
+        [field]: target.value,
+      },
+    });
+  }
+
+  protected updateEmailDeliveryNumber(
+    field: 'smtpPort',
+    event: Event,
+  ): void {
+    const target = event.target as HTMLInputElement | null;
+    if (!target) return;
+    this.patchCompanyProfile({
+      emailDelivery: {
+        ...this.companyProfileDraft().emailDelivery,
+        [field]: Math.max(0, Number(target.value) || 0),
+      },
+    });
+  }
+
+  protected updateEmailDeliveryBoolean(
+    field: 'enabled' | 'smtpSecure',
+    event: Event,
+  ): void {
+    const target = event.target as HTMLInputElement | null;
+    if (!target) return;
+    this.patchCompanyProfile({
+      emailDelivery: {
+        ...this.companyProfileDraft().emailDelivery,
+        [field]: target.checked,
+      },
+    });
+  }
+
+  protected selectedEmailProviderPreset(): EmailProviderPreset | null {
+    const code = this.companyProfileDraft().emailDelivery.providerCode;
+    return this.EMAIL_PROVIDER_PRESETS.find((item) => item.code === code) ?? null;
+  }
+
+  protected emailAuthModeLabel(mode: EmailDeliveryAuthMode): string {
+    return mode === 'oauth' ? 'OAuth' : 'Password / SMTP';
+  }
+
+  // ========================================================================
+  // TEMPLATE EMAIL · testi riutilizzabili con codici segnaposto
+  // ========================================================================
+
+  /** Tipologie di template email disponibili. */
+  protected readonly EMAIL_TEMPLATE_KINDS: ReadonlyArray<{ kind: EmailTemplateKind; label: string }> = [
+    { kind: 'preventivo', label: 'Preventivo' },
+    { kind: 'ore-buste-paga', label: 'Ore · buste paga' },
+    { kind: 'generico', label: 'Generico' },
+  ];
+
+  /**
+   * Codici segnaposto inseribili nei template, raggruppati per ambito.
+   * Al momento dell'invio vengono sostituiti con i dati reali (data, mese,
+   * anno, azienda, preventivo…).
+   */
+  protected readonly EMAIL_TEMPLATE_PLACEHOLDERS: ReadonlyArray<{
+    group: string;
+    items: ReadonlyArray<{ code: string; label: string }>;
+  }> = [
+      {
+        group: 'Data',
+        items: [
+          { code: '{{mese}}', label: 'Mese in numero (es. 03)' },
+          { code: '{{mese_esteso}}', label: 'Nome del mese (es. marzo)' },
+          { code: '{{anno}}', label: 'Anno a 4 cifre (es. 2026)' },
+          { code: '{{mese_anno}}', label: 'Mese e anno (es. marzo 2026)' },
+          { code: '{{data}}', label: 'Data odierna (gg/mm/aaaa)' },
+        ],
+      },
+      {
+        group: 'Azienda',
+        items: [
+          { code: '{{ragione_sociale}}', label: 'Ragione sociale azienda' },
+          { code: '{{email_azienda}}', label: 'Email azienda' },
+          { code: '{{telefono_azienda}}', label: 'Telefono azienda' },
+          { code: '{{operatore}}', label: 'Operatore collegato' },
+        ],
+      },
+      {
+        group: 'Preventivo',
+        items: [
+          { code: '{{cliente}}', label: 'Nome cliente' },
+          { code: '{{numero_preventivo}}', label: 'Numero preventivo' },
+          { code: '{{totale_preventivo}}', label: 'Totale preventivo' },
+          { code: '{{scadenza_preventivo}}', label: 'Scadenza preventivo' },
+        ],
+      },
+    ];
+
+  /** Template selezionato nell'editor (id). */
+  protected readonly selectedEmailTemplateId = signal<string>('');
+  /** Campo su cui inserire i codici segnaposto: oggetto o corpo. */
+  private readonly emailTemplateActiveField = signal<'subject' | 'body'>('body');
+  /** Anteprima del template in modifica, rigenerata con il pulsante "Anteprima". */
+  private readonly emailTemplatePreview = signal<{ subject: string; body: string } | null>(null);
+
+  /** Campi della "pagina" di composizione email rapida. */
+  protected readonly emailComposeTo = signal<string>('');
+  protected readonly emailComposeSubject = signal<string>('');
+  protected readonly emailComposeBody = signal<string>('');
+
+  @ViewChild('emailTemplateSubject') private emailTemplateSubjectInput?: ElementRef<HTMLInputElement>;
+  @ViewChild('emailTemplateBody') private emailTemplateBodyInput?: ElementRef<HTMLTextAreaElement>;
+
+  /** Template email salvati nella bozza corrente. */
+  protected readonly emailTemplates = computed<ReadonlyArray<EmailTemplateRecord>>(
+    () => this.companyProfileDraft().emailDelivery?.templates ?? [],
+  );
+
+  /** Template attualmente aperto nell'editor (o il primo disponibile). */
+  protected readonly selectedEmailTemplate = computed<EmailTemplateRecord | null>(() => {
+    const templates = this.emailTemplates();
+    const id = this.selectedEmailTemplateId();
+    return templates.find((item) => item.id === id) ?? templates[0] ?? null;
+  });
+
+  /** Sostituisce i codici segnaposto `{{...}}` con i valori reali. */
+  private renderEmailTemplate(template: string, overrides: Record<string, string> = {}): string {
+    if (!template) {
+      return '';
+    }
+
+    const now = new Date();
+    const nomiMesi = [
+      'gennaio', 'febbraio', 'marzo', 'aprile', 'maggio', 'giugno',
+      'luglio', 'agosto', 'settembre', 'ottobre', 'novembre', 'dicembre',
+    ];
+    const profile = this.companyProfileDraft();
+
+    const contesto: Record<string, string> = {
+      mese: String(now.getMonth() + 1).padStart(2, '0'),
+      mese_esteso: nomiMesi[now.getMonth()],
+      anno: String(now.getFullYear()),
+      mese_anno: `${nomiMesi[now.getMonth()]} ${now.getFullYear()}`,
+      data: now.toLocaleDateString('it-IT'),
+      ragione_sociale: profile.legalName || 'la nostra azienda',
+      email_azienda: profile.email || '',
+      telefono_azienda: profile.phone || '',
+      operatore: this.auth.displayName() || '',
+      cliente: 'Mario Rossi',
+      numero_preventivo: 'PRV-000',
+      totale_preventivo: '1.250,00 €',
+      scadenza_preventivo: now.toLocaleDateString('it-IT'),
+      ...overrides,
+    };
+
+    return template.replace(/\{\{\s*([a-zA-Z_]+)\s*\}\}/g, (match, key: string) => {
+      const valore = contesto[key.toLowerCase()];
+      return valore === undefined ? match : valore;
+    });
+  }
+
+  /** Aggiorna l'elenco template salvandolo nella bozza (si conferma con "Salva"). */
+  private patchEmailTemplates(templates: EmailTemplateRecord[]): void {
+    this.patchCompanyProfile({
+      emailDelivery: { ...this.companyProfileDraft().emailDelivery, templates },
+    });
+  }
+
+  protected selectEmailTemplate(id: string): void {
+    this.selectedEmailTemplateId.set(id);
+    this.emailTemplatePreview.set(null);
+  }
+
+  /** Crea un nuovo template vuoto e lo apre nell'editor. */
+  protected addEmailTemplate(kind: EmailTemplateKind = 'generico'): void {
+    const id = `tpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const label = this.EMAIL_TEMPLATE_KINDS.find((item) => item.kind === kind)?.label ?? 'Generico';
+    this.patchEmailTemplates([
+      ...this.emailTemplates(),
+      { id, kind, name: `${label} (nuovo)`, subject: '', body: '' },
+    ]);
+    this.selectedEmailTemplateId.set(id);
+    this.emailTemplatePreview.set(null);
+  }
+
+  protected removeEmailTemplate(id: string): void {
+    const rimanenti = this.emailTemplates().filter((item) => item.id !== id);
+    this.patchEmailTemplates(rimanenti);
+    if (this.selectedEmailTemplateId() === id) {
+      this.selectedEmailTemplateId.set(rimanenti[0]?.id ?? '');
+    }
+    this.emailTemplatePreview.set(null);
+  }
+
+  protected updateEmailTemplateField(field: 'name' | 'subject' | 'body', event: Event): void {
+    const target = event.target as HTMLInputElement | HTMLTextAreaElement | null;
+    const corrente = this.selectedEmailTemplate();
+    if (!target || !corrente) return;
+    this.patchEmailTemplates(
+      this.emailTemplates().map((item) => (item.id === corrente.id ? { ...item, [field]: target.value } : item)),
+    );
+    this.emailTemplatePreview.set(null);
+  }
+
+  protected updateEmailTemplateKind(event: Event): void {
+    const target = event.target as HTMLSelectElement | null;
+    const corrente = this.selectedEmailTemplate();
+    if (!target || !corrente) return;
+    this.patchEmailTemplates(
+      this.emailTemplates().map((item) =>
+        item.id === corrente.id ? { ...item, kind: target.value as EmailTemplateKind } : item,
+      ),
+    );
+  }
+
+  /** Memorizza su quale campo (oggetto/corpo) inserire i codici segnaposto. */
+  protected focusEmailTemplateField(field: 'subject' | 'body'): void {
+    this.emailTemplateActiveField.set(field);
+  }
+
+  /** Inserisce un codice segnaposto nella posizione del cursore del campo attivo. */
+  protected insertEmailPlaceholder(code: string): void {
+    const corrente = this.selectedEmailTemplate();
+    if (!corrente) return;
+
+    const field = this.emailTemplateActiveField();
+    const element = field === 'subject'
+      ? this.emailTemplateSubjectInput?.nativeElement
+      : this.emailTemplateBodyInput?.nativeElement;
+    const valore = field === 'subject' ? corrente.subject : corrente.body;
+    const start = element?.selectionStart ?? valore.length;
+    const end = element?.selectionEnd ?? valore.length;
+    const aggiornato = `${valore.slice(0, start)}${code}${valore.slice(end)}`;
+
+    this.patchEmailTemplates(
+      this.emailTemplates().map((item) => (item.id === corrente.id ? { ...item, [field]: aggiornato } : item)),
+    );
+    this.emailTemplatePreview.set(null);
+
+    const caret = start + code.length;
+    if (element) {
+      requestAnimationFrame(() => {
+        element.focus();
+        element.setSelectionRange(caret, caret);
+      });
+    }
+  }
+
+  /** Genera l'anteprima del template in modifica con i dati correnti. */
+  protected previewSelectedEmailTemplate(): void {
+    const corrente = this.selectedEmailTemplate();
+    if (!corrente) return;
+    this.emailTemplatePreview.set({
+      subject: this.renderEmailTemplate(corrente.subject),
+      body: this.renderEmailTemplate(corrente.body),
+    });
+  }
+
+  /** Anteprima corrente (null finché non viene richiesta). */
+  protected readonly emailTemplatePreviewValue = computed(() => this.emailTemplatePreview());
+
+  protected updateEmailComposeField(field: 'to' | 'subject' | 'body', event: Event): void {
+    const valore = (event.target as HTMLInputElement | HTMLTextAreaElement | null)?.value ?? '';
+    if (field === 'to') {
+      this.emailComposeTo.set(valore);
+    } else if (field === 'subject') {
+      this.emailComposeSubject.set(valore);
+    } else {
+      this.emailComposeBody.set(valore);
+    }
+  }
+
+  /** Precompila la composizione rapida con un template esistente. */
+  protected applyComposeTemplate(id: string): void {
+    const template = this.emailTemplates().find((item) => item.id === id);
+    if (!template) return;
+    this.emailComposeSubject.set(this.renderEmailTemplate(template.subject));
+    this.emailComposeBody.set(this.renderEmailTemplate(template.body));
+  }
+
+  protected clearEmailCompose(): void {
+    this.emailComposeTo.set('');
+    this.emailComposeSubject.set('');
+    this.emailComposeBody.set('');
+  }
+
+  /**
+   * Invia l'email davvero tramite SMTP, usando l'endpoint /api/send-email del
+   * server locale/produzione e la configurazione salvata in Impostazioni → Email.
+   * Restituisce `unreachable: true` quando non c'è una configurazione attiva
+   * oppure il server di invio non risponde: in quel caso il chiamante può
+   * ricadere sull'apertura del client di posta.
+   */
+  private async inviaEmailTramiteSmtp(messaggio: {
+    to: string;
+    subject: string;
+    body: string;
+  }): Promise<{ ok: boolean; unreachable?: boolean; error?: string }> {
+    const email = this.companyProfileDraft().emailDelivery;
+
+    // Senza configurazione SMTP attiva non si tenta l'invio reale.
+    if (!email?.enabled || !email.smtpHost || !email.smtpUsername || !email.smtpPassword) {
+      return { ok: false, unreachable: true };
+    }
+
+    // Evita combinazioni SMTP incoerenti che portano quasi sempre a errori 502.
+    if (email.smtpPort === 587 && email.smtpSecure) {
+      return {
+        ok: false,
+        error: 'Con la porta 587 disattiva "SSL / TLS implicito". Usa 587 senza SSL oppure 465 con SSL.',
+      };
+    }
+    if (email.smtpPort === 465 && !email.smtpSecure) {
+      return {
+        ok: false,
+        error: 'Con la porta 465 attiva "SSL / TLS implicito". In alternativa usa 587 senza SSL.',
+      };
+    }
+
+    try {
+      const response = await fetch('/api/send-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          smtp: {
+            host: email.smtpHost,
+            port: email.smtpPort,
+            secure: email.smtpSecure,
+            username: email.smtpUsername,
+            password: email.smtpPassword,
+          },
+          fromName: email.senderName,
+          fromEmail: email.senderEmail || email.smtpUsername,
+          replyTo: email.replyToEmail,
+          to: messaggio.to,
+          subject: messaggio.subject,
+          body: messaggio.body,
+        }),
+      });
+
+      // Se la risposta non è JSON (es. pagina HTML di fallback) il server di
+      // invio non è disponibile: si segnala come non raggiungibile.
+      const contentType = response.headers.get('content-type') ?? '';
+      if (!contentType.includes('application/json')) {
+        return { ok: false, unreachable: true };
+      }
+
+      const dati = (await response.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (response.ok && dati?.ok) {
+        return { ok: true };
+      }
+      return { ok: false, error: dati?.error || `Errore del server (${response.status}).` };
+    } catch {
+      // Server di invio non raggiungibile.
+      return { ok: false, unreachable: true };
+    }
+  }
+
+  /** Invia la comunicazione: prima via SMTP, altrimenti apre il client di posta. */
+  protected async sendComposeEmail(): Promise<void> {
+    const destinatario = this.emailComposeTo().trim();
+    if (!destinatario) {
+      this.pushToast('Inserisci il destinatario dell’email.', 'error');
+      return;
+    }
+
+    const oggetto = this.emailComposeSubject().trim();
+    const corpo = this.emailComposeBody();
+
+    // Tentativo di invio reale tramite SMTP configurato in Impostazioni → Email.
+    const esito = await this.inviaEmailTramiteSmtp({ to: destinatario, subject: oggetto, body: corpo });
+    if (esito.ok) {
+      this.pushToast('Email inviata.', 'success');
+      return;
+    }
+    if (!esito.unreachable) {
+      this.pushToast(`Invio non riuscito: ${esito.error}`, 'error');
+      return;
+    }
+
+    // Fallback: apre il client di posta con i campi già compilati.
+    const targetUrl =
+      `mailto:${destinatario}?subject=${encodeURIComponent(oggetto)}&body=${encodeURIComponent(corpo)}`;
+    const aperto = this.privacyDispatch.openExternalUrl(targetUrl);
+    if (!aperto) {
+      this.pushToast('Popup bloccato dal browser: impossibile aprire il client di posta.', 'error');
+      return;
+    }
+    this.pushToast('Email pronta nel client di posta.', 'success');
+  }
+
   /** Conferma e persiste le modifiche ai dati azienda. */
   protected saveCompanyProfile(): void {
     const draft = this.companyProfileDraft();
@@ -16372,11 +16968,49 @@ ${paymentXml}
 
     const wasExempt = this.data.salesVatExempt();
     const fiscalRegime: FiscalRegime = draft.fiscalRegime === 'forfettario' ? 'forfettario' : 'ordinario';
+    const emailDelivery = draft.emailDelivery;
+
+    if (emailDelivery.enabled) {
+      if (!emailDelivery.senderEmail.trim()) {
+        this.pushToast('Configura l’indirizzo mittente prima di attivare l’email dal gestionale.', 'error');
+        return;
+      }
+      if (!emailDelivery.smtpHost.trim()) {
+        this.pushToast('Configura il server SMTP del provider email.', 'error');
+        return;
+      }
+      if (!emailDelivery.smtpUsername.trim()) {
+        this.pushToast('Inserisci lo username SMTP della casella email.', 'error');
+        return;
+      }
+      if (emailDelivery.authMode === 'password' && !emailDelivery.smtpPassword.trim()) {
+        this.pushToast('Inserisci la password SMTP o la password per app del provider.', 'error');
+        return;
+      }
+      if (emailDelivery.smtpPort === 587 && emailDelivery.smtpSecure) {
+        this.pushToast('SMTP non valido: con la porta 587 disattiva "SSL / TLS implicito".', 'error');
+        return;
+      }
+      if (emailDelivery.smtpPort === 465 && !emailDelivery.smtpSecure) {
+        this.pushToast('SMTP non valido: con la porta 465 attiva "SSL / TLS implicito".', 'error');
+        return;
+      }
+    }
 
     this.data.updateCompanyProfile({
       ...draft,
       legalName: draft.legalName.trim(),
       fiscalRegime,
+      emailDelivery: {
+        ...emailDelivery,
+        providerLabel: emailDelivery.providerLabel.trim() || 'Custom SMTP',
+        senderName: emailDelivery.senderName.trim(),
+        senderEmail: emailDelivery.senderEmail.trim(),
+        replyToEmail: emailDelivery.replyToEmail.trim(),
+        smtpHost: emailDelivery.smtpHost.trim(),
+        smtpUsername: emailDelivery.smtpUsername.trim(),
+        smtpPassword: emailDelivery.smtpPassword,
+      },
       invoiceTransmission: {
         ...draft.invoiceTransmission,
         taxRegime: fiscalRegime === 'forfettario' ? 'RF19' : 'RF01',
@@ -17871,9 +18505,15 @@ ${paymentXml}
     this.selectCashClient(createdClient.id);
     this.dispatchCashPrivacyConsent(updatedClient);
     this.closeCashClientModal();
+
+    // Con il link remoto il contatto resta salvato ma non autorizzato finché il
+    // cliente non conferma; con la firma in negozio è subito utilizzabile.
+    const autorizzato = this.isClientAuthorized(updatedClient);
     this.pushToast(
-      `Nuovo cliente creato. Privacy pronta via ${this.cashPrivacyDispatchLabel().toLowerCase()}.`,
-      'success',
+      autorizzato
+        ? `Nuovo cliente creato e autorizzato. Privacy via ${this.cashPrivacyDispatchLabel().toLowerCase()}.`
+        : 'Cliente salvato ma non autorizzato: sarà utilizzabile dopo la conferma del link privacy.',
+      autorizzato ? 'success' : 'error',
     );
   }
 
@@ -18694,7 +19334,12 @@ ${paymentXml}
       phone: record.phone,
       email: record.email,
       city: record.city,
-      address: record.address,
+      // Per i contatti storici senza indirizzo strutturato si riporta l'indirizzo
+      // completo nel campo "Via", così non va perso durante la modifica.
+      street: record.street ?? record.address ?? '',
+      streetNumber: record.streetNumber ?? '',
+      postalCode: record.postalCode ?? '',
+      province: record.province ?? '',
       segment: record.segment,
       preferredContact: record.preferredContact,
       notes: record.notes,
@@ -19072,6 +19717,11 @@ ${paymentXml}
       return;
     }
 
+    // I preventivi possono usare solo contatti con privacy autorizzata.
+    if (this.blockUnauthorizedClient(client, 'preventivi')) {
+      return;
+    }
+
     const billingProfile = client.privacyProfile.billingProfile;
     this.quoteForm.patchValue({
       customerName: client.name,
@@ -19095,6 +19745,11 @@ ${paymentXml}
   }
 
   protected applyTicketClient(client: ClientRecord): void {
+    // Gli interventi possono usare solo contatti con privacy autorizzata.
+    if (this.blockUnauthorizedClient(client, 'assistenza')) {
+      return;
+    }
+
     const currentTitle = this.ticketForm.controls.title.value.trim();
     this.ticketForm.patchValue({
       customerName: client.name,
@@ -19281,7 +19936,7 @@ ${paymentXml}
     }
   }
 
-  protected sendQuoteEmail(quoteId: string): void {
+  protected async sendQuoteEmail(quoteId: string): Promise<void> {
     const quote = this.allQuotes().find((item) => item.id === quoteId);
     if (!quote) {
       return;
@@ -19292,14 +19947,38 @@ ${paymentXml}
       return;
     }
 
-    const subject = `Preventivo ${this.quoteCode(quote.id)} - ${quote.projectType}`;
-    const body =
+    // Se l'azienda ha configurato un template per i preventivi, lo usa;
+    // altrimenti ricade sul testo standard predefinito.
+    const template = this.emailTemplates().find((item) => item.kind === 'preventivo');
+    const soggettoDefault = `Preventivo ${this.quoteCode(quote.id)} - ${quote.projectType}`;
+    const corpoDefault =
       `Gentile ${quote.customerName},\n\n` +
       `In allegato trovi il riepilogo del preventivo per "${quote.projectType}" per un totale di € ${quote.value.toLocaleString('it-IT')}.\n\n` +
       `Il preventivo è valido fino al ${quote.dueDate}.\n\n` +
       `Restiamo a disposizione per qualsiasi chiarimento.\n\n` +
       `Cordiali saluti,\nAudiomax`;
 
+    const valoriPreventivo = {
+      cliente: quote.customerName,
+      numero_preventivo: this.quoteCode(quote.id),
+      totale_preventivo: `€ ${quote.value.toLocaleString('it-IT')}`,
+      scadenza_preventivo: quote.dueDate,
+    };
+    const subject = template ? this.renderEmailTemplate(template.subject, valoriPreventivo) : soggettoDefault;
+    const body = template ? this.renderEmailTemplate(template.body, valoriPreventivo) : corpoDefault;
+
+    // Tentativo di invio reale tramite SMTP configurato in Impostazioni → Email.
+    const esito = await this.inviaEmailTramiteSmtp({ to: quote.customerEmail, subject, body });
+    if (esito.ok) {
+      this.pushToast('Email inviata al cliente.', 'success');
+      return;
+    }
+    if (!esito.unreachable) {
+      this.pushToast(`Invio non riuscito: ${esito.error}`, 'error');
+      return;
+    }
+
+    // Fallback: apre il client di posta con i campi già compilati.
     const targetUrl = `mailto:${quote.customerEmail}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
     this.privacyDispatch.openExternalUrl(targetUrl);
   }
@@ -20765,6 +21444,44 @@ ${paymentXml}
     return this.clientPendingCount(clientId) > 0;
   }
 
+  /**
+   * Stato d'uso del contatto derivato dalla privacy: effettivo, in attesa della
+   * conferma dal link WhatsApp oppure revocato dal cliente.
+   */
+  protected readonly clientAuthorization = (client: ClientRecord): ClientAuthorizationState =>
+    resolveClientAuthorization(client.privacyProfile);
+
+  protected readonly isClientAuthorized = (client: ClientRecord): boolean =>
+    this.clientAuthorization(client) === 'effettivo';
+
+  protected clientAuthorizationLabel(state: ClientAuthorizationState): string {
+    if (state === 'revocato') {
+      return 'Privacy revocata';
+    }
+    if (state === 'in-attesa') {
+      return 'In attesa privacy';
+    }
+    return 'Autorizzato';
+  }
+
+  /**
+   * Impedisce di usare un contatto per nuove operazioni finché il cliente non
+   * ha confermato la privacy dal link remoto.
+   */
+  private blockUnauthorizedClient(client: ClientRecord, contesto: string): boolean {
+    const state = this.clientAuthorization(client);
+
+    if (state === 'effettivo') {
+      return false;
+    }
+
+    const motivo = state === 'revocato'
+      ? 'ha revocato i consensi privacy'
+      : 'non ha ancora confermato la privacy dal link';
+    this.pushToast(`Contatto bloccato in ${contesto}: ${client.name} ${motivo}.`, 'error');
+    return true;
+  }
+
   protected cashStatusLabel(status: CashTransactionRecord['status']): string {
     if (status === 'annullato') {
       return 'annullato';
@@ -20936,7 +21653,10 @@ ${paymentXml}
         phone: '',
         email: '',
         city: '',
-        address: '',
+        street: '',
+        streetNumber: '',
+        postalCode: '',
+        province: '',
         segment: '',
         preferredContact: 'telefono',
         notes: '',
@@ -20951,6 +21671,155 @@ ${paymentXml}
         billingCountry: 'IT',
       });
     });
+  }
+
+  /**
+   * Compone l'indirizzo completo a partire dai campi strutturati del contatto
+   * (via, civico, CAP, città, provincia), così da conservare un'unica stringa
+   * leggibile per visualizzazione e documenti.
+   */
+  private composeClientAddress(dati: {
+    street?: string;
+    streetNumber?: string;
+    postalCode?: string;
+    city?: string;
+    province?: string;
+  }): string {
+    const via = (dati.street ?? '').trim();
+    const civico = (dati.streetNumber ?? '').trim();
+    const cap = (dati.postalCode ?? '').trim();
+    const citta = (dati.city ?? '').trim();
+    const provincia = (dati.province ?? '').trim().toUpperCase();
+
+    const viaCompleta = [via, civico].filter((parte) => parte.length > 0).join(' ');
+    const localita = [cap, citta].filter((parte) => parte.length > 0).join(' ');
+    const localitaCompleta = localita
+      ? provincia
+        ? `${localita} (${provincia})`
+        : localita
+      : provincia
+        ? `(${provincia})`
+        : '';
+
+    return [viaCompleta, localitaCompleta].filter((parte) => parte.length > 0).join(', ');
+  }
+
+  /** Comuni candidati quando un CAP corrisponde a più località. */
+  protected readonly capLookupMatches = signal<ReadonlyArray<CapComune>>([]);
+  protected readonly capLookupLoading = signal(false);
+  /** Città candidate quando il nome comune produce più CAP possibili. */
+  protected readonly cityLookupMatches = signal<ReadonlyArray<ComuneCapMatch>>([]);
+  protected readonly cityLookupLoading = signal(false);
+  // Progressivo richieste: scarta le risposte obsolete se il CAP cambia rapidamente.
+  private capLookupRequestId = 0;
+  // Progressivo richieste: scarta le risposte obsolete se la città cambia rapidamente.
+  private cityLookupRequestId = 0;
+
+  /** Ricerca il comune dal CAP digitato nel form contatto (dataset offline). */
+  protected async onClientPostalCodeChange(event: Event): Promise<void> {
+    const valore = (event.target as HTMLInputElement).value.trim();
+    this.capLookupMatches.set([]);
+    this.cityLookupMatches.set([]);
+    if (!this.capLookup.isCapValido(valore)) {
+      return;
+    }
+    const richiesta = ++this.capLookupRequestId;
+    this.capLookupLoading.set(true);
+    try {
+      const comuni = await this.capLookup.cerca(valore);
+      if (richiesta !== this.capLookupRequestId) {
+        return;
+      }
+      if (comuni.length === 1) {
+        this.applyCapComune(comuni[0]);
+      } else {
+        this.capLookupMatches.set(comuni);
+      }
+    } catch {
+      // Dataset CAP non disponibile: l'utente compila città e provincia a mano.
+    } finally {
+      if (richiesta === this.capLookupRequestId) {
+        this.capLookupLoading.set(false);
+      }
+    }
+  }
+
+  /** Applica il comune selezionato dall'elenco (CAP con più località). */
+  protected selectCapComuneByIndex(index: string): void {
+    const posizione = Number(index);
+    const comune = this.capLookupMatches()[posizione];
+    if (comune) {
+      this.applyCapComune(comune);
+    }
+  }
+
+  /** Ricerca città italiane e propone CAP/provincia usando il dataset locale. */
+  protected async onClientCityInput(event: Event): Promise<void> {
+    const valore = (event.target as HTMLInputElement).value.trim();
+    this.cityLookupMatches.set([]);
+    if (valore.length < 2) {
+      return;
+    }
+
+    const richiesta = ++this.cityLookupRequestId;
+    this.cityLookupLoading.set(true);
+    try {
+      const comuni = await this.capLookup.cercaPerComune(valore);
+      if (richiesta !== this.cityLookupRequestId) {
+        return;
+      }
+
+      const esatti = comuni.filter(
+        (item) => this.normalizzaComune(item.comune) === this.normalizzaComune(valore),
+      );
+
+      if (esatti.length === 1) {
+        this.applyComuneCapMatch(esatti[0]);
+      } else if (esatti.length > 1) {
+        this.cityLookupMatches.set(esatti);
+      } else {
+        this.cityLookupMatches.set(comuni);
+      }
+    } catch {
+      // Dataset comuni non disponibile: l'utente compila CAP e provincia a mano.
+    } finally {
+      if (richiesta === this.cityLookupRequestId) {
+        this.cityLookupLoading.set(false);
+      }
+    }
+  }
+
+  /** Applica la città scelta dall'elenco città -> CAP/provincia. */
+  protected selectComuneCapByIndex(index: string): void {
+    const posizione = Number(index);
+    const match = this.cityLookupMatches()[posizione];
+    if (match) {
+      this.applyComuneCapMatch(match);
+    }
+  }
+
+  /** Applica il comune selezionato (o risolto) ai campi città e provincia. */
+  private applyCapComune(comune: CapComune): void {
+    this.clientForm.patchValue({ city: comune.comune, province: comune.sigla });
+    this.capLookupMatches.set([]);
+  }
+
+  /** Applica città, CAP e provincia partendo dal lookup del comune. */
+  private applyComuneCapMatch(match: ComuneCapMatch): void {
+    this.clientForm.patchValue({
+      city: match.comune,
+      province: match.sigla,
+      postalCode: match.cap,
+    });
+    this.cityLookupMatches.set([]);
+  }
+
+  private normalizzaComune(value: string): string {
+    return (value ?? '')
+      .trim()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
   }
 
   /** Operatore da proporre di default nel preventivo: quello attivo se presente in elenco. */
@@ -22009,6 +22878,40 @@ ${paymentXml}
       .replace(/'/g, '&#39;');
   }
 
+  // Nei documenti stampati evitiamo placeholder tecnici o email sintetiche.
+  private printablePrivacyValue(value: string | null | undefined, fallback = ''): string {
+    const normalized = (value ?? '').trim();
+    if (!normalized || normalized === 'Non indicato' || normalized === 'Non indicata') {
+      return fallback;
+    }
+    return normalized;
+  }
+
+  private printablePrivacyEmail(value: string | null | undefined): string {
+    const normalized = this.printablePrivacyValue(value);
+    if (!normalized) {
+      return '';
+    }
+    if (/@(?:crm|cash)\.local$/i.test(normalized)) {
+      return '';
+    }
+    return normalized;
+  }
+
+  protected detailClientEmail(value: string | null | undefined): string {
+    return this.printablePrivacyEmail(value) || 'Non inserito';
+  }
+
+  protected remoteSignedPrivacyDocument(cliente: ClientRecord): ClientPrivacyArchiveRecord | null {
+    return (
+      cliente.privacyProfile.archive.find((entry) => entry.type === 'consenso-firmato') ?? null
+    );
+  }
+
+  protected canAttachManualPrivacyDocument(cliente: ClientRecord): boolean {
+    return !cliente.privacyProfile.remoteConsentUrl;
+  }
+
   protected signedDelta(quantity: number): string {
     return `${quantity > 0 ? '+' : ''}${quantity}`;
   }
@@ -22135,23 +23038,49 @@ ${paymentXml}
     return profile;
   }
 
+  // I vecchi draft privacy usavano un id temporaneo; prima di copiare/inviare il
+  // link lo riportiamo sempre all'id reale del contatto.
+  private ensureCanonicalPrivacyLink(client: ClientRecord): ClientRecord {
+    const currentLink = client.privacyProfile.remoteConsentUrl;
+    if (!currentLink?.startsWith('/privacy-consent/temp-')) {
+      return client;
+    }
+
+    const updatedClient: ClientRecord = {
+      ...client,
+      privacyProfile: {
+        ...client.privacyProfile,
+        remoteConsentUrl: `/privacy-consent/${client.id}`,
+      },
+    };
+    this.data.updateClient(updatedClient);
+    return updatedClient;
+  }
+
   private dispatchCashPrivacyConsent(client: ClientRecord): void {
+    const targetClient = this.ensureCanonicalPrivacyLink(client);
     const dispatchChannel = this.cashPrivacyDispatchChannel();
 
+    // Firma in negozio: si genera il documento A4 con i dati del contatto che il
+    // cliente firmerà in negozio, senza inviare alcun link remoto.
+    if (dispatchChannel === 'firma') {
+      this.printPrivacyConsentDocument(targetClient);
+      return;
+    }
+
     const result = this.privacyDispatch.dispatchRemoteConsent({
-      clientName: client.name,
-      clientPhone: client.phone,
-      clientEmail: client.email,
-      remoteConsentUrl: client.privacyProfile.remoteConsentUrl,
+      clientName: targetClient.name,
+      clientPhone: targetClient.phone,
+      clientEmail: targetClient.email,
+      remoteConsentUrl: targetClient.privacyProfile.remoteConsentUrl,
       dispatchChannel,
+      // Link pubblico configurato in Impostazioni → Dati Azienda, così il cliente
+      // riceve un indirizzo online e non un link locale.
+      baseUrl: this.companyProfile().publicBaseUrl,
     });
 
     if (result.status === 'missing-link') {
-      if (dispatchChannel === 'firma') {
-        this.pushToast('Consenso in negozio selezionato: nessun link remoto da inviare.', 'success');
-      } else {
-        this.pushToast('Nessun link privacy disponibile per l’invio.', 'error');
-      }
+      this.pushToast('Nessun link privacy disponibile per l’invio.', 'error');
       return;
     }
 
@@ -22170,36 +23099,322 @@ ${paymentXml}
       return;
     }
 
-    if (dispatchChannel !== 'firma') {
-      const timestamp = new Date().toISOString();
-      this.data.updateClient({
-        ...client,
-        privacyProfile: {
-          ...client.privacyProfile,
-          remoteConsentStatus: 'inviato',
-          audit: [
-            {
-              id: `privacy-audit-${crypto.randomUUID()}`,
-              action: 'link-generato',
-              detail: `Preparato invio link consenso remoto via ${dispatchChannel}.`,
-              operator: this.cashCurrentOperator(),
-              channel: 'cassa',
-              createdAt: timestamp,
-            },
-            ...client.privacyProfile.audit,
-          ],
-          archive: client.privacyProfile.archive.map((entry) =>
-            entry.type === 'consenso-remoto' && entry.url === client.privacyProfile.remoteConsentUrl
-              ? {
-                ...entry,
-                status: 'inviato',
-                createdAt: timestamp,
-              }
-              : entry,
-          ),
-        },
-      });
+    if (result.status === 'local-only') {
+      this.pushToast(
+        'WhatsApp e` stato aperto per l’anteprima, ma il link privacy punta ancora a localhost. Per farlo aprire da telefono esterno imposta un URL LAN/pubblico in Impostazioni -> Dati azienda -> URL pubblico gestionale.',
+        'error',
+      );
     }
+
+    const timestamp = new Date().toISOString();
+    this.data.updateClient({
+      ...targetClient,
+      privacyProfile: {
+        ...targetClient.privacyProfile,
+        remoteConsentStatus: 'inviato',
+        audit: [
+          {
+            id: `privacy-audit-${crypto.randomUUID()}`,
+            action: 'link-generato',
+            detail: `Preparato invio link consenso remoto via ${dispatchChannel}.`,
+            operator: this.cashCurrentOperator(),
+            channel: 'cassa',
+            createdAt: timestamp,
+          },
+          ...targetClient.privacyProfile.audit,
+        ],
+        archive: targetClient.privacyProfile.archive.map((entry) =>
+          entry.type === 'consenso-remoto' && entry.url === targetClient.privacyProfile.remoteConsentUrl
+            ? {
+              ...entry,
+              status: 'inviato',
+              createdAt: timestamp,
+            }
+            : entry,
+        ),
+      },
+    });
+  }
+
+  /**
+   * Genera il documento privacy in formato A4 (stampa/PDF) con i dati del
+   * contatto e i consensi raccolti, da far firmare al cliente in negozio.
+   */
+  private printPrivacyConsentDocument(client: ClientRecord): void {
+    const azienda = this.companyProfile();
+    const privacy = client.privacyProfile;
+    const nomeCliente = this.printablePrivacyValue(client.name);
+    const telefonoCliente = this.printablePrivacyValue(client.phone);
+    const emailCliente = this.printablePrivacyEmail(client.email);
+    const cittaCliente = this.printablePrivacyValue(client.city);
+
+    const indirizzoCliente = [
+      [client.street, client.streetNumber].filter((parte) => !!parte && parte.trim().length > 0).join(' '),
+      [client.postalCode, client.city].filter((parte) => !!parte && parte.trim().length > 0).join(' '),
+      client.province ? `(${client.province})` : '',
+    ]
+      .filter((parte) => parte.length > 0)
+      .join(', ') || this.printablePrivacyValue(client.address);
+
+    const sedeAzienda = [
+      azienda.address,
+      [azienda.postalCode, azienda.city].filter((parte) => !!parte).join(' '),
+      azienda.province ? `(${azienda.province})` : '',
+    ]
+      .filter((parte) => !!parte && parte.trim().length > 0)
+      .join(', ');
+    const metaAzienda = `${azienda.vatNumber ? `P.IVA ${this.escapeHtml(azienda.vatNumber)}` : ''}${
+      azienda.vatNumber && azienda.phone ? ' · ' : ''
+    }${azienda.phone ? this.escapeHtml(azienda.phone) : ''}`;
+    const recapitoAzienda = `${sedeAzienda ? `${this.escapeHtml(sedeAzienda)}<br>` : ''}${
+      azienda.email ? this.escapeHtml(azienda.email) : '&nbsp;'
+    }`;
+
+    // Riga consenso: casella spuntata in base al valore effettivamente raccolto.
+    const rigaConsenso = (attivo: boolean, testo: string): string =>
+      `<li><span class="box">${attivo ? 'X' : '&nbsp;'}</span><span>${this.escapeHtml(testo)}</span></li>`;
+
+    const html = `<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <title>Consenso privacy - ${this.escapeHtml(nomeCliente || 'Cliente')}</title>
+  <style>
+    @page { size: A4; margin: 11mm 12mm; }
+    * { box-sizing: border-box; }
+    html, body { background:#fff; }
+    body { font-family: system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif; color:#0f172a; margin:0; font-size:11.2px; line-height:1.38; }
+    .sheet { min-height: calc(297mm - 22mm); display:flex; flex-direction:column; gap:10px; }
+    header { border:1px solid #cbd5e1; border-radius:12px; padding:10px 12px; display:flex; justify-content:space-between; gap:14px; align-items:flex-start; }
+    .brand { font-size:15px; font-weight:800; letter-spacing:.02em; }
+    .brand small { display:block; font-weight:500; color:#475569; font-size:11px; letter-spacing:0; }
+    .sede { text-align:right; font-size:11px; color:#475569; }
+    .hero { text-align:center; padding:2px 0 0; }
+    h1 { font-size:14px; text-align:center; margin:0 0 3px; text-transform:uppercase; letter-spacing:.04em; }
+    .sub { text-align:center; color:#475569; font-size:10px; margin:0; }
+    h2 { font-size:10.5px; text-transform:uppercase; letter-spacing:.06em; color:#334155; margin:4px 0 6px; }
+    .panel { border:1px solid #dbe3ef; border-radius:10px; padding:8px 9px; }
+    table.dati { width:100%; border-collapse:collapse; }
+    table.dati td { border:1px solid #cbd5e1; padding:6px 8px; vertical-align:top; }
+    table.dati td.lbl { width:34%; background:#f1f5f9; font-weight:600; color:#334155; }
+    p { margin:0; text-align:justify; }
+    ul.consensi { list-style:none; padding:0; margin:0; }
+    ul.consensi li { display:flex; gap:8px; align-items:flex-start; margin-bottom:5px; }
+    ul.consensi .box { flex:0 0 16px; width:16px; height:16px; border:1.5px solid #0f172a; border-radius:3px; display:inline-flex; align-items:center; justify-content:center; font-weight:800; font-size:12px; line-height:1; }
+    .signature-area { margin-top:auto; padding:18mm 0 8mm 6mm; }
+    .luogo { margin:0 0 14mm; font-size:11px; }
+    .firma { display:flex; justify-content:space-between; gap:14mm; }
+    .firma .riga { flex:0 0 calc(50% - 7mm); }
+    .firma .linea { border-bottom:1px solid #0f172a; height:28px; width:96%; }
+    .firma .etichetta { font-size:11px; color:#475569; margin-top:4px; }
+  </style>
+</head>
+<body>
+  <div class="sheet">
+    <header>
+      <div class="brand">${this.escapeHtml(azienda.legalName || 'Audiomax')}
+        <small>${metaAzienda}</small>
+      </div>
+      <div class="sede">
+          ${recapitoAzienda}
+      </div>
+    </header>
+
+    <div class="hero">
+      <h1>Informativa privacy e consenso al trattamento dei dati personali</h1>
+      <p class="sub">Ai sensi del Regolamento UE 2016/679 (GDPR) e del D.lgs. 196/2003</p>
+    </div>
+
+    <section class="panel">
+      <h2>Dati del sottoscritto</h2>
+      <table class="dati">
+        <tr><td class="lbl">Nome e cognome</td><td>${this.escapeHtml(nomeCliente) || '&nbsp;'}</td></tr>
+        <tr><td class="lbl">Telefono</td><td>${this.escapeHtml(telefonoCliente) || '&nbsp;'}</td></tr>
+        <tr><td class="lbl">Email</td><td>${this.escapeHtml(emailCliente) || '&nbsp;'}</td></tr>
+        <tr><td class="lbl">Città</td><td>${this.escapeHtml(cittaCliente) || '&nbsp;'}</td></tr>
+        <tr><td class="lbl">Indirizzo</td><td>${this.escapeHtml(indirizzoCliente) || '&nbsp;'}</td></tr>
+      </table>
+    </section>
+
+    <section class="panel">
+      <h2>Informativa</h2>
+      <p>Il sottoscritto dichiara di aver ricevuto e preso visione dell'informativa sul trattamento dei dati
+        personali fornita da ${this.escapeHtml(azienda.legalName || 'Audiomax')}, che li trattera' per le finalita'
+        connesse alla gestione del rapporto commerciale, agli obblighi di legge e alle attivita' operative
+        (assistenza, installazione, fatturazione), conservandoli per il tempo necessario agli scopi indicati.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Consensi</h2>
+      <ul class="consensi">
+        ${rigaConsenso(privacy.noticeAcknowledged, "Informativa mostrata e registrata: dichiaro di aver preso visione dell'informativa privacy.")}
+        ${rigaConsenso(privacy.emailMarketing.granted, "Acconsento all'invio di comunicazioni commerciali via email.")}
+        ${rigaConsenso(privacy.whatsappMarketing.granted, "Acconsento all'invio di comunicazioni commerciali via WhatsApp.")}
+        ${rigaConsenso(privacy.fidelityProfiling.granted, "Acconsento ad attivita' di fidelity e profilazione commerciale.")}
+      </ul>
+    </section>
+
+    <div class="signature-area">
+      <div class="luogo">Luogo e data: ________________________________________________</div>
+
+      <div class="firma">
+        <div class="riga">
+          <div class="linea"></div>
+          <div class="etichetta">Firma del cliente (il sottoscritto)</div>
+        </div>
+        <div class="riga">
+          <div class="linea"></div>
+          <div class="etichetta">Per l'azienda</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    const popup = window.open('', '_blank', 'width=820,height=900');
+
+    if (!popup) {
+      this.pushToast('Popup bloccato dal browser: impossibile aprire il documento privacy.', 'error');
+      return;
+    }
+
+    popup.document.open();
+    popup.document.write(html);
+    popup.document.close();
+    popup.focus();
+    setTimeout(() => {
+      popup.print();
+    }, 250);
+  }
+
+  /** Documento firmato scelto nel form e in attesa di essere allegato al salvataggio. */
+  protected readonly firmaDocumentoPendente = signal<CompressedFile | null>(null);
+
+  /** Link privacy assoluto del contatto, pronto da inviare (WhatsApp/email). */
+  protected linkPrivacyCliente(cliente: ClientRecord): string {
+    const percorso = this.ensureCanonicalPrivacyLink(cliente).privacyProfile.remoteConsentUrl;
+    if (!percorso) {
+      return '';
+    }
+    return this.privacyDispatch.buildAbsoluteUrl(percorso, this.companyProfile().publicBaseUrl);
+  }
+
+  /** Copia negli appunti il link privacy del contatto. */
+  protected async copiaLinkPrivacy(cliente: ClientRecord): Promise<void> {
+    const link = this.linkPrivacyCliente(cliente);
+    if (!link) {
+      this.pushToast('Link privacy non ancora disponibile per questo contatto.', 'error');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(link);
+      if (this.privacyDispatch.isLoopbackUrl(link)) {
+        this.pushToast(
+          'Link privacy copiato, ma punta a localhost: all’esterno non si apre. Imposta un URL LAN/pubblico in Impostazioni -> Dati azienda -> URL pubblico gestionale.',
+          'error',
+        );
+      } else {
+        this.pushToast('Link privacy copiato negli appunti.', 'success');
+      }
+    } catch {
+      this.pushToast('Copia non riuscita: seleziona e copia il link manualmente.', 'error');
+    }
+  }
+
+  /** Legge e comprime il documento firmato scelto nel form nuovo contatto. */
+  protected async onFirmaDocumentoSelected(event: Event): Promise<void> {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) {
+      return;
+    }
+    try {
+      this.firmaDocumentoPendente.set(await this.privacyDocs.compressFile(file));
+    } catch {
+      this.pushToast('Impossibile leggere il documento selezionato.', 'error');
+    }
+  }
+
+  protected rimuoviFirmaDocumento(): void {
+    this.firmaDocumentoPendente.set(null);
+  }
+
+  /** Allega subito un documento firmato a un contatto già esistente. */
+  protected async allegaDocumentoPrivacy(cliente: ClientRecord, event: Event): Promise<void> {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) {
+      return;
+    }
+    try {
+      const documento = await this.privacyDocs.compressFile(file);
+      this.salvaDocumentoPrivacy(cliente, documento, 'Documento firmato in negozio');
+    } catch {
+      this.pushToast('Impossibile leggere il documento selezionato.', 'error');
+    }
+  }
+
+  /** Aggiunge un documento firmato all'archivio privacy del contatto. */
+  private salvaDocumentoPrivacy(cliente: ClientRecord, documento: CompressedFile, titolo: string): void {
+    const timestamp = new Date().toISOString();
+    // Riprende la versione più aggiornata del contatto per non sovrascrivere modifiche recenti.
+    const corrente = this.data.clients().find((item) => item.id === cliente.id) ?? cliente;
+
+    this.data.updateClient({
+      ...corrente,
+      privacyProfile: {
+        ...corrente.privacyProfile,
+        archive: [
+          {
+            id: `privacy-archive-${crypto.randomUUID()}`,
+            type: 'scansione-firmata',
+            title: titolo,
+            status: 'registrato',
+            channel: 'crm',
+            url: documento.dataUrl,
+            fileName: documento.fileName,
+            mimeType: documento.mimeType,
+            signatureMode: 'cartacea',
+            createdAt: timestamp,
+          },
+          ...corrente.privacyProfile.archive,
+        ],
+        audit: [
+          {
+            id: `privacy-audit-${crypto.randomUUID()}`,
+            action: 'documento-allegato',
+            detail: `Documento privacy firmato allegato (${documento.fileName}, ${this.privacyDocs.formattaDimensione(documento.size)}).`,
+            operator: this.cashCurrentOperator(),
+            channel: 'crm',
+            createdAt: timestamp,
+          },
+          ...corrente.privacyProfile.audit,
+        ],
+      },
+    });
+
+    this.pushToast('Documento firmato allegato alla scheda contatto.', 'success');
+  }
+
+  /** Apre o scarica un documento privacy archiviato (data URL o link esterno). */
+  protected apriDocumentoPrivacy(voce: { url: string | null; fileName?: string; title: string }): void {
+    if (!voce.url) {
+      return;
+    }
+    const link = document.createElement('a');
+    link.href = voce.url;
+    if (voce.url.startsWith('data:')) {
+      link.download = voce.fileName || `${voce.title || 'documento'}.pdf`;
+    } else {
+      link.target = '_blank';
+      link.rel = 'noopener';
+    }
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   }
 
   private normalizeLookup(value: string | null | undefined): string {

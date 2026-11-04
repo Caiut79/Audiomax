@@ -33,6 +33,9 @@ export const routes: Routes = [
     loadComponent: () =>
       import('./privacy-consent-page').then((module) => module.PrivacyConsentPageComponent),
     title: 'Audiomax CRM | Consensi Privacy',
+    data: {
+      standalonePortal: true,
+    },
   },
   // ✅ EP v3: Portale Dipendenti STANDALONE — senza shell CRM condivisa (no sidebar, no topbar gestionale)
   // Renderizza solo il portalino dedicato del dipendente.

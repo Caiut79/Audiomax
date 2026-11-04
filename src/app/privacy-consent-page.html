@@ -1,109 +1,164 @@
 <section class="privacy-page">
-  @if (client(); as currentClient) {
-    <div class="privacy-card">
-      <div class="privacy-head">
-        <div>
-          <span class="privacy-kicker">Stato del consenso</span>
-          <h1>{{ currentClient.name }}</h1>
-          <p>Gestisci solo i consensi opzionali collegati alla scheda cliente.</p>
-        </div>
-        <div class="privacy-head-side">
-          <span class="privacy-status-pill">{{ currentClient.privacyProfile.remoteConsentStatus }}</span>
-          <a routerLink="/clienti" class="privacy-link">Torna al gestionale</a>
-        </div>
+  @if (faseConclusa()) {
+  <div class="privacy-card empty">
+    <span class="privacy-kicker">Consenso registrato</span>
+    <h1>Operazione completata</h1>
+    <p>{{ messaggio() || 'Il consenso privacy è stato registrato correttamente.' }}</p>
+    @if (pdfFinaleUrl()) {
+    <div class="privacy-actions">
+      <button type="button" class="btn-primary" (click)="apriPdfFinale()">Apri il PDF</button>
+    </div>
+    }
+    <p class="text-muted">Puoi chiudere questa pagina e tornare a WhatsApp.</p>
+  </div>
+  } @else if (client(); as currentClient) {
+  <div class="privacy-card">
+    <div class="privacy-head">
+      <div>
+        <span class="privacy-kicker">Consenso privacy</span>
+        <h1>{{ currentClient.name }}</h1>
+        <p>Conferma il trattamento dei tuoi dati personali e le preferenze di contatto.</p>
       </div>
-
-      <div class="privacy-status-grid" role="status" aria-live="polite">
-        @for (card of statusCards(); track card.label) {
-          <div class="privacy-status-card">
-            <span>{{ card.label }}</span>
-            <strong>{{ card.value }}</strong>
-            <small>{{ card.detail }}</small>
-          </div>
-        }
+      <div class="privacy-head-side">
+        <span class="privacy-status-pill">{{ currentClient.privacyProfile.remoteConsentStatus }}</span>
       </div>
+    </div>
 
-      <div class="privacy-grid">
-        <div class="privacy-panel">
-          <h2>Scelte del cliente</h2>
-          <label class="privacy-choice">
-            <input
-              type="checkbox"
-              [checked]="emailMarketing()"
-              (change)="setEmailMarketing($any($event.target).checked)"
-            >
-            <span>
-              <strong>Email marketing</strong>
-              <small>Offerte, novità e campagne commerciali via email</small>
-            </span>
-          </label>
-
-          <label class="privacy-choice">
-            <input
-              type="checkbox"
-              [checked]="whatsappMarketing()"
-              (change)="setWhatsappMarketing($any($event.target).checked)"
-            >
-            <span>
-              <strong>WhatsApp marketing</strong>
-              <small>Messaggi promozionali e comunicazioni commerciali via WhatsApp</small>
-            </span>
-          </label>
-
-          <label class="privacy-choice">
-            <input
-              type="checkbox"
-              [checked]="fidelityProfiling()"
-              (change)="setFidelityProfiling($any($event.target).checked)"
-            >
-            <span>
-              <strong>Fidelity e profilazione</strong>
-              <small>Proposte personalizzate, punti e storico preferenze</small>
-            </span>
-          </label>
-
-          <div class="privacy-actions">
-            <button type="button" class="btn-primary" (click)="confirmConsents()">Conferma scelte</button>
-            <button type="button" class="btn-ghost" (click)="rejectConsents()">Rifiuta consensi opzionali</button>
-          </div>
+    <div class="privacy-grid">
+      <div class="privacy-panel">
+        <h2>I tuoi dati</h2>
+        <div class="privacy-summary">
+          <div><span>Nome</span><strong>{{ currentClient.name }}</strong></div>
+          <div><span>Telefono</span><strong>{{ currentClient.phone }}</strong></div>
+          <div><span>Email</span><strong>{{ emailCliente() }}</strong></div>
+          <div><span>Città</span><strong>{{ currentClient.city }}</strong></div>
+          <div><span>Indirizzo</span><strong>{{ currentClient.address }}</strong></div>
         </div>
 
-        <div class="privacy-panel">
-          <h2>Riepilogo</h2>
-          <div class="privacy-summary">
-            <div><span>Base giuridica</span><strong>{{ currentClient.privacyProfile.lawfulBasis }}</strong></div>
-            <div><span>Informativa</span><strong>@if (currentClient.privacyProfile.noticeAcknowledged) { Registrata } @else { Mancante }</strong></div>
-            <div><span>Stato remoto</span><strong>{{ currentClient.privacyProfile.remoteConsentStatus }}</strong></div>
-            <div><span>Contatto preferito</span><strong>{{ currentClient.preferredContact }}</strong></div>
-          </div>
+        <h2>Consensi</h2>
+        <label class="privacy-choice obbligatorio">
+          <input type="checkbox" [checked]="informativaAccettata()"
+            (change)="setInformativaAccettata($any($event.target).checked)">
+          <span>
+            <strong>Informativa privacy (obbligatoria)</strong>
+            <small>Dichiaro di aver preso visione dell'informativa e acconsento al trattamento dei miei dati
+              personali per la gestione del rapporto commerciale.</small>
+            <button type="button" class="privacy-inline-link" (click)="toggleInformativaCompleta()">
+              {{ informativaCompletaAperta() ? 'Nascondi informativa completa' : 'Leggi informativa completa' }}
+            </button>
+          </span>
+        </label>
 
-          <div class="privacy-note">
-            <span>Conservazione</span>
-            <p>{{ currentClient.privacyProfile.dataRetentionNote }}</p>
+        @if (informativaCompletaAperta()) {
+        <div class="privacy-notice-full">
+          @for (sezione of informativaCompleta(); track sezione.titolo) {
+          <div class="privacy-notice-section">
+            <strong>{{ sezione.titolo }}</strong>
+            @for (paragrafo of sezione.paragrafi; track paragrafo) {
+            <p>{{ paragrafo }}</p>
+            }
           </div>
-
-          @if (archivePreview().length) {
-            <div class="privacy-archive">
-              <span class="privacy-archive-title">Archivio recente</span>
-              @for (entry of archivePreview(); track entry.id) {
-                <div class="privacy-archive-row">
-                  <div>
-                    <strong>{{ entry.title }}</strong>
-                    <small>{{ entry.type }} · {{ entry.channel }}</small>
-                  </div>
-                  <span class="privacy-archive-badge">{{ entry.status }}</span>
-                </div>
-              }
-            </div>
           }
         </div>
+        }
+
+        <p class="privacy-subtitle">Consensi facoltativi</p>
+        @if (mostraEmailMarketing()) {
+        <label class="privacy-choice">
+          <input type="checkbox" [checked]="emailMarketing()"
+            (change)="setEmailMarketing($any($event.target).checked)">
+          <span>
+            <strong>Email marketing</strong>
+            <small>Offerte, novità e campagne commerciali via email</small>
+          </span>
+        </label>
+        }
+
+        <label class="privacy-choice">
+          <input type="checkbox" [checked]="whatsappMarketing()"
+            (change)="setWhatsappMarketing($any($event.target).checked)">
+          <span>
+            <strong>WhatsApp marketing</strong>
+            <small>Messaggi promozionali e comunicazioni commerciali via WhatsApp</small>
+          </span>
+        </label>
+
+        <label class="privacy-choice">
+          <input type="checkbox" [checked]="fidelityProfiling()"
+            (change)="setFidelityProfiling($any($event.target).checked)">
+          <span>
+            <strong>Fidelity e profilazione</strong>
+            <small>Proposte personalizzate, punti e storico preferenze</small>
+          </span>
+        </label>
+      </div>
+
+      <div class="privacy-panel">
+        <h2>Firma</h2>
+        <div class="privacy-signature">
+          <canvas #firmaCanvas class="firma-canvas" aria-label="Area per la firma" role="img"
+            (pointerdown)="iniziaFirma($any($event))" (pointermove)="disegnaFirma($any($event))"
+            (pointerup)="terminaFirma()" (pointerleave)="terminaFirma()" (pointercancel)="terminaFirma()"></canvas>
+          <div class="privacy-signature-actions">
+            <button type="button" class="btn-ghost" (click)="pulisciFirma()">Pulisci</button>
+          </div>
+        </div>
+
+        <div class="privacy-auto-sign">
+          <label>
+            <span>Nome e cognome per la firma automatica</span>
+            <input type="text" [value]="nomeFirma()" placeholder="Es. Mario Rossi"
+              (input)="setNomeFirma($event)">
+          </label>
+          <button type="button" class="btn-ghost" (click)="firmaAutomatica()">Firma automatica</button>
+        </div>
+
+        @if (firmaPresente()) {
+        <p class="privacy-note-inline">Firma acquisita ({{ firmaMode() }}).</p>
+        }
+
+        @if (messaggio()) {
+        <p class="privacy-feedback" [class.ok]="completato()">{{ messaggio() }}</p>
+        }
+
+        <div class="privacy-actions">
+          <button type="button" class="btn-primary" [disabled]="!puoConfermare()" (click)="confermaConsensi()">
+            {{ elaborazione() ? 'Generazione PDF…' : 'Conferma e scarica il PDF' }}
+          </button>
+          <button type="button" class="btn-ghost" (click)="rejectConsents()">Revoca consensi opzionali</button>
+        </div>
+
+        <div class="privacy-note">
+          <span>Conservazione</span>
+          <p>{{ currentClient.privacyProfile.dataRetentionNote }}</p>
+        </div>
+
+        @if (documentiFirmati().length) {
+        <div class="privacy-archive">
+          <span class="privacy-archive-title">Documenti firmati</span>
+          @for (documento of documentiFirmati(); track documento.id) {
+          <div class="privacy-archive-row">
+            <div>
+              <strong>{{ documento.title }}</strong>
+              <small>{{ documento.fileName || documento.type }}</small>
+            </div>
+            <button type="button" class="btn-ghost" (click)="scaricaDocumento(documento)">Scarica</button>
+          </div>
+          }
+        </div>
+        }
       </div>
     </div>
+  </div>
+  } @else if (caricamentoContatto()) {
+  <div class="privacy-card empty">
+    <h1>Caricamento in corso</h1>
+    <p>Stiamo recuperando i dati del consenso, attendi qualche istante.</p>
+  </div>
   } @else {
-    <div class="privacy-card empty">
-      <h1>Link non valido</h1>
-      <p>Il cliente associato a questo consenso non è disponibile nel gestionale.</p>
-      <a routerLink="/clienti" class="privacy-link">Apri clienti</a>
-    </div>
+  <div class="privacy-card empty">
+    <h1>Link non valido</h1>
+    <p>Il cliente associato a questo consenso non è disponibile nel gestionale.</p>
+  </div>
   }
 </section>

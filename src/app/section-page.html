@@ -139,6 +139,11 @@
             <button type="button" class="pos-client-option" (click)="selectCashClient(client.id)">
               <span class="pos-client-option-head">
                 <strong>{{ client.name }}</strong>
+                @if (clientAuthorization(client) !== 'effettivo') {
+                <span class="client-auth-badge" [class.danger]="clientAuthorization(client) === 'revocato'">
+                  {{ clientAuthorizationLabel(clientAuthorization(client)) }}
+                </span>
+                }
                 @if (clientHasPendingTransactions(client.id)) {
                 <span class="client-alert-badge danger">! € {{ clientPendingAmount(client.id).toLocaleString('it-IT')
                   }}</span>
@@ -321,6 +326,14 @@
               <td>
                 <div class="client-name-cell">
                   <strong>{{ client.name }}</strong>
+                  @if (clientAuthorization(client) !== 'effettivo') {
+                  <span class="client-auth-badge" [class.danger]="clientAuthorization(client) === 'revocato'"
+                    [title]="clientAuthorization(client) === 'revocato'
+                      ? 'Consensi privacy revocati dal cliente'
+                      : 'Privacy non ancora confermata dal cliente dal link WhatsApp'">
+                    {{ clientAuthorizationLabel(clientAuthorization(client)) }}
+                  </span>
+                  }
                   @if (clientHasPendingTransactions(client.id)) {
                   <span class="client-alert-badge" title="Vai in cassa per saldare l’insoluto"
                     (click)="$event.stopPropagation(); openCashSettlementForClient(client.id)">
@@ -438,7 +451,7 @@
               client.privacyProfile.billingProfile ? client.privacyProfile.billingProfile.kind : 'privato' }}</strong>
           </div>
           <div class="detail-field"><span>Telefono</span><strong>{{ client.phone || 'Non inserito' }}</strong></div>
-          <div class="detail-field"><span>Email</span><strong>{{ client.email || 'Non inserito' }}</strong></div>
+          <div class="detail-field"><span>Email</span><strong>{{ detailClientEmail(client.email) }}</strong></div>
           <div class="detail-field"><span>Indirizzo</span><strong>{{ client.address || 'Non inserito' }}, {{ client.city
               }}</strong></div>
           <div class="detail-field"><span>Canale Preferito</span><strong class="capitalize-text">{{
@@ -476,6 +489,9 @@
         <div class="detail-section client-detail-section">
           <span class="detail-section-title client-detail-section-title">Privacy e consensi</span>
           <div class="detail-fields client-detail-highlight">
+            <div class="detail-field"><span>Autorizzazione</span><strong
+                [class.text-danger]="clientAuthorization(client) === 'revocato'">{{
+                clientAuthorizationLabel(clientAuthorization(client)) }}</strong></div>
             <div class="detail-field"><span>Informativa</span><strong>{{
                 client.privacyProfile.noticeAcknowledged ? 'Registrata' : 'Mancante' }}</strong></div>
             <div class="detail-field"><span>Versione informativa</span><strong>{{
@@ -490,15 +506,25 @@
                 client.privacyProfile.whatsappMarketing.granted ? 'Concesso' : 'Non concesso' }}</strong></div>
             <div class="detail-field"><span>Profilazione fidelity</span><strong>{{
                 client.privacyProfile.fidelityProfiling.granted ? 'Concesso' : 'Non concesso' }}</strong></div>
-            @if (client.privacyProfile.remoteConsentUrl) {
-            <div class="detail-field"><span>Link consenso</span>
-              <a class="btn-sm" [routerLink]="client.privacyProfile.remoteConsentUrl">Apri</a>
-            </div>
-            }
           </div>
 
           @if (client.privacyProfile.dataRetentionNote) {
           <p class="text-muted client-detail-empty">{{ client.privacyProfile.dataRetentionNote }}</p>
+          }
+
+          <span class="detail-subtitle">Link privacy online</span>
+          @if (linkPrivacyCliente(client); as linkPrivacy) {
+          <div class="cash-client-local-privacy-row">
+            <input class="filter-input" type="text" readonly [value]="linkPrivacy"
+              aria-label="Link privacy del contatto">
+            <button type="button" class="btn-sm" (click)="copiaLinkPrivacy(client)">Copia</button>
+            <a class="btn-sm" [href]="linkPrivacy" target="_blank" rel="noopener">Apri</a>
+            @if (remoteSignedPrivacyDocument(client); as privacyPdf) {
+            <button type="button" class="btn-sm" (click)="apriDocumentoPrivacy(privacyPdf)">PDF firmato</button>
+            }
+          </div>
+          } @else {
+          <p class="text-muted client-detail-empty">Link non disponibile per questo contatto.</p>
           }
 
           <span class="detail-subtitle">Documenti archiviati</span>
@@ -512,7 +538,7 @@
               <div class="record-actions">
                 <span class="badge badge-info">{{ entry.status }}</span>
                 @if (entry.url) {
-                <a class="btn-sm" [routerLink]="entry.url">Apri</a>
+                <button type="button" class="btn-sm" (click)="apriDocumentoPrivacy(entry)">Apri</button>
                 }
                 <span class="text-muted">{{ entry.createdAt.slice(0, 10) }}</span>
               </div>
@@ -521,6 +547,17 @@
             <p class="text-muted client-detail-empty">Nessun documento privacy archiviato per questo contatto.</p>
             }
           </div>
+
+          @if (canAttachManualPrivacyDocument(client)) {
+          <div class="privacy-upload-row">
+            <label class="btn-sm privacy-upload-label">
+              📎 Allega documento firmato
+              <input type="file" accept="image/*,application/pdf,.pdf,.png,.jpg,.jpeg" hidden
+                (change)="allegaDocumentoPrivacy(client, $event)">
+            </label>
+            <span class="text-muted">Foto/scan della firma in negozio (JPG, PNG, PDF).</span>
+          </div>
+          }
 
           <span class="detail-subtitle">Registro attività</span>
           <div class="record-list compact">
@@ -787,7 +824,6 @@
                   placeholder="Numero cellulare / WhatsApp"></label>
               <label><span>Email</span><input type="email" formControlName="email"
                   placeholder="nome@dominio.it"></label>
-              <label><span>Città</span><input type="text" formControlName="city" placeholder="Città"></label>
             </div>
           </section>
 
@@ -824,8 +860,42 @@
               <p class="form-section-hint">Recapiti di spedizione e installazione</p>
             </header>
             <div class="form-grid">
-              <label><span>Indirizzo</span><input type="text" formControlName="address"
-                  placeholder="Via e numero civico" autocomplete="address-line1"></label>
+              <label class="wide-field"><span>Città</span>
+                <input type="text" formControlName="city" placeholder="Es. Torino"
+                  autocomplete="address-level2" (input)="onClientCityInput($event)">
+                @if (cityLookupLoading()) { <small class="field-hint">Ricerca CAP e provincia…</small> }
+              </label>
+              <label class="address-province"><span>Provincia</span><input type="text" formControlName="province"
+                  placeholder="Es. TO" maxlength="2" autocomplete="address-level1"></label>
+              <label class="address-cap"><span>CAP</span>
+                <input type="text" formControlName="postalCode" placeholder="Es. 10121" maxlength="5"
+                  inputmode="numeric" autocomplete="postal-code" (change)="onClientPostalCodeChange($event)">
+                @if (capLookupLoading()) { <small class="field-hint">Ricerca comune…</small> }
+              </label>
+              <label><span>Via</span><input type="text" formControlName="street"
+                  placeholder="Es. Via Roma" autocomplete="address-line1"></label>
+              <label class="address-number"><span>N. civico</span><input type="text" formControlName="streetNumber"
+                  placeholder="Es. 12" autocomplete="address-line2"></label>
+              @if (cityLookupMatches().length > 1) {
+              <label class="wide-field"><span>Comune (più CAP per questa città)</span>
+                <select (change)="selectComuneCapByIndex($any($event.target).value)">
+                  <option value="">Seleziona CAP e provincia…</option>
+                  @for (match of cityLookupMatches(); track $index) {
+                  <option [value]="$index">{{ match.comune }} ({{ match.sigla }}) · CAP {{ match.cap }}</option>
+                  }
+                </select>
+              </label>
+              }
+              @if (capLookupMatches().length > 1) {
+              <label class="wide-field"><span>Comune (più risultati per questo CAP)</span>
+                <select (change)="selectCapComuneByIndex($any($event.target).value)">
+                  <option value="">Seleziona il comune…</option>
+                  @for (comune of capLookupMatches(); track $index) {
+                  <option [value]="$index">{{ comune.comune }} ({{ comune.sigla }})</option>
+                  }
+                </select>
+              </label>
+              }
             </div>
           </section>
 
@@ -858,37 +928,19 @@
             <header class="form-section-head">
               <span class="form-section-icon">🔒</span>
               <h3 class="form-section-title">Privacy e consensi</h3>
-              <p class="form-section-hint">Archivio e invio WhatsApp</p>
+              <p class="form-section-hint">Consensi GDPR e canale di invio</p>
             </header>
-            <div class="cash-client-dispatch">
-              <span class="detail-subtitle">Invio privacy</span>
-              <div class="cash-client-dispatch-chips">
-                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'whatsapp'"
-                  [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'whatsapp'"
-                  (click)="setCashPrivacyDispatchChannel('whatsapp')">WhatsApp</button>
-                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'email'"
-                  [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'email'"
-                  (click)="setCashPrivacyDispatchChannel('email')">Email</button>
-                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'firma'"
-                  [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'firma'"
-                  (click)="setCashPrivacyDispatchChannel('firma')">Firma in negozio</button>
-              </div>
-              <div class="cash-client-local-privacy">
-                <span class="detail-subtitle">Link privacy (test locale)</span>
-                <div class="cash-client-local-privacy-row">
-                  <input class="filter-input" type="url" aria-label="URL base per il test locale del consenso privacy"
-                    placeholder="Es: http://192.168.1.10:4200" [value]="privacyBaseUrlOverride()"
-                    (input)="updatePrivacyBaseUrlOverride($event)">
-                  <button type="button" class="btn-sm" (click)="resetPrivacyBaseUrlOverride()">Reset</button>
-                </div>
-              </div>
-            </div>
+            @if (cashPrivacyDispatchChannel() === 'whatsapp') {
+            <p class="text-muted privacy-manual-note">Con il link WhatsApp i consensi vengono raccolti online dal
+              cliente: la privacy obbligatoria è la condizione per conservare i dati sul gestionale, mentre marketing e
+              fidelity restano facoltativi e scelti dal cliente. Non serve spuntare nulla manualmente.</p>
+            } @else {
             <div class="pos-privacy-card">
-              <span class="detail-subtitle">Certificazioni privacy</span>
-              <label class="pos-check-row">
+              <span class="detail-subtitle">Consensi raccolti</span>
+              <label class="pos-check-row obbligatorio">
                 <input type="checkbox" [checked]="cashPrivacyNoticeAcknowledged()"
                   (change)="setCashPrivacyNoticeAcknowledged($any($event.target).checked)">
-                <span>Informativa mostrata e registrata</span>
+                <span>Informativa mostrata e registrata (obbligatoria)</span>
               </label>
               <label class="pos-check-row">
                 <input type="checkbox" [checked]="cashPrivacyEmailMarketing()"
@@ -906,6 +958,39 @@
                 <span>Consenso fidelity e profilazione commerciale</span>
               </label>
             </div>
+            }
+            <div class="cash-client-dispatch">
+              <span class="detail-subtitle">Canale di raccolta consenso</span>
+              <div class="cash-client-dispatch-chips">
+                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'whatsapp'"
+                  [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'whatsapp'"
+                  (click)="setCashPrivacyDispatchChannel('whatsapp')">WhatsApp (link)</button>
+                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'email'"
+                  [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'email'" disabled
+                  title="Invio privacy via email temporaneamente disattivato"
+                  (click)="setCashPrivacyDispatchChannel('email')">Email (presto)</button>
+                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'firma'"
+                  [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'firma'"
+                  (click)="setCashPrivacyDispatchChannel('firma')">Firma in negozio (PDF)</button>
+              </div>
+              <p class="text-muted">Al salvataggio del contatto: <strong>WhatsApp</strong> apre la chat col link privacy
+                online; <strong>Firma in negozio</strong> genera il documento A4 da stampare e firmare.</p>
+            </div>
+            @if (cashPrivacyDispatchChannel() === 'firma') {
+            <div class="privacy-upload-row">
+              <label class="btn-sm privacy-upload-label">
+                📎 Allega documento firmato
+                <input type="file" accept="image/*,application/pdf,.pdf,.png,.jpg,.jpeg" hidden
+                  (change)="onFirmaDocumentoSelected($event)">
+              </label>
+              @if (firmaDocumentoPendente(); as documento) {
+              <span class="text-muted">Allegato pronto: {{ documento.fileName }}</span>
+              <button type="button" class="btn-sm" (click)="rimuoviFirmaDocumento()">Rimuovi</button>
+              } @else {
+              <span class="text-muted">Foto/scan della firma raccolta in negozio (JPG, PNG, PDF).</span>
+              }
+            </div>
+            }
           </section>
 
           <section class="form-section">
@@ -1253,6 +1338,11 @@
                 @for (client of quoteClientSuggestions(); track client.id) {
                 <button type="button" class="quote-client-suggestion" (click)="importQuoteClient(client.id)">
                   <strong>{{ client.name }}</strong>
+                  @if (clientAuthorization(client) !== 'effettivo') {
+                  <span class="client-auth-badge" [class.danger]="clientAuthorization(client) === 'revocato'">
+                    {{ clientAuthorizationLabel(clientAuthorization(client)) }}
+                  </span>
+                  }
                   <span>{{ client.phone }} · {{ client.city }}</span>
                 </button>
                 }
@@ -1964,7 +2054,10 @@
             @if (ddtClientSuggestions().length) {
             <div class="ep-pill-row">
               @for (client of ddtClientSuggestions(); track client.id) {
-              <button type="button" class="ep-pill" (click)="ddtSelectClient(client)">{{ client.name }}</button>
+              <button type="button" class="ep-pill" (click)="ddtSelectClient(client)">{{ client.name }}@if
+                (clientAuthorization(client) !== 'effettivo') { <span class="client-auth-badge"
+                  [class.danger]="clientAuthorization(client) === 'revocato'">{{
+                  clientAuthorizationLabel(clientAuthorization(client)) }}</span> }</button>
               }
             </div>
             }
@@ -3962,36 +4055,6 @@
           }
         </div>
 
-        <div class="cash-client-dispatch">
-          <span class="detail-subtitle">Invio privacy</span>
-          <div class="cash-client-dispatch-chips">
-            <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'whatsapp'"
-              [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'whatsapp'"
-              (click)="setCashPrivacyDispatchChannel('whatsapp')">WhatsApp</button>
-            <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'email'"
-              [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'email'"
-              (click)="setCashPrivacyDispatchChannel('email')">Email</button>
-            <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'firma'"
-              [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'firma'"
-              (click)="setCashPrivacyDispatchChannel('firma')">Firma in negozio</button>
-          </div>
-          <p class="text-muted">Il cliente viene creato subito e il consenso remoto resta pronto per l'invio sul
-            canale
-            scelto.</p>
-          <div class="cash-client-local-privacy">
-            <span class="detail-subtitle">Link privacy (test locale)</span>
-            <div class="cash-client-local-privacy-row">
-              <input class="filter-input" type="url" aria-label="URL base per il test locale del consenso privacy"
-                placeholder="Es: http://192.168.1.10:4200" [value]="privacyBaseUrlOverride()"
-                (input)="updatePrivacyBaseUrlOverride($event)">
-              <button type="button" class="btn-sm" (click)="resetPrivacyBaseUrlOverride()">Reset</button>
-            </div>
-            <p class="text-muted">Se stai testando da telefono, inserisci l’IP del PC in rete per rendere cliccabile
-              il
-              link dal messaggio WhatsApp.</p>
-          </div>
-        </div>
-
         <div class="pos-privacy-card">
           <span class="detail-subtitle">Privacy cliente</span>
           <label class="pos-check-row">
@@ -4014,6 +4077,24 @@
               (change)="setCashPrivacyFidelityProfiling($any($event.target).checked)">
             <span>Consenso fidelity e profilazione commerciale</span>
           </label>
+        </div>
+
+        <div class="cash-client-dispatch">
+          <span class="detail-subtitle">Canale di raccolta consenso</span>
+          <div class="cash-client-dispatch-chips">
+            <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'whatsapp'"
+              [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'whatsapp'"
+              (click)="setCashPrivacyDispatchChannel('whatsapp')">WhatsApp (link)</button>
+            <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'email'"
+              [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'email'" disabled
+              title="Invio privacy via email temporaneamente disattivato"
+              (click)="setCashPrivacyDispatchChannel('email')">Email (presto)</button>
+            <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'firma'"
+              [attr.aria-pressed]="cashPrivacyDispatchChannel() === 'firma'"
+              (click)="setCashPrivacyDispatchChannel('firma')">Firma in negozio (PDF)</button>
+          </div>
+          <p class="text-muted">Il cliente viene creato subito: con <strong>WhatsApp</strong> si apre la chat col link
+            privacy online, con <strong>Firma in negozio</strong> si genera il documento A4 da firmare.</p>
         </div>
 
         <div class="cash-client-modal-actions">
@@ -4756,6 +4837,11 @@
                 @for (client of ticketClientSuggestions(); track client.id) {
                 <button type="button" class="quote-client-suggestion" (click)="applyTicketClient(client)">
                   <strong>{{ client.name }}</strong>
+                  @if (clientAuthorization(client) !== 'effettivo') {
+                  <span class="client-auth-badge" [class.danger]="clientAuthorization(client) === 'revocato'">
+                    {{ clientAuthorizationLabel(clientAuthorization(client)) }}
+                  </span>
+                  }
                   <span>{{ client.phone }} · {{ client.city }}</span>
                 </button>
                 }
@@ -10495,6 +10581,13 @@
             <input type="text" [value]="companyProfileDraft().website"
               (change)="updateCompanyProfileSetting('website', $event)" placeholder="www.audiomax.it">
           </label>
+          <label class="wide">
+            <span>URL pubblico gestionale</span>
+            <input type="url" [value]="companyProfileDraft().publicBaseUrl"
+              (change)="updateCompanyProfileSetting('publicBaseUrl', $event)"
+              placeholder="Es. https://app.audiomax.it">
+            <small class="field-hint">Usato per generare i link privacy online inviati ai clienti (WhatsApp). In locale usa un IP LAN tipo `http://192.168.x.x:4200`, non `localhost`.</small>
+          </label>
           <label>
             <span>IBAN</span>
             <input type="text" [value]="companyProfileDraft().iban"
@@ -10537,6 +10630,251 @@
           <button type="button" class="btn-primary" [disabled]="!companyProfileDirty()"
             (click)="saveCompanyProfile()">Salva modifiche</button>
         </div>
+      </div>
+      }
+
+      @case ('email') {
+      <div class="op-card">
+        <h2 class="op-card-title">
+          ✉️ Email mittente
+          <span class="op-card-title-right">
+            <span class="badge" [class.badge-success]="companyProfileDraft().emailDelivery.enabled"
+              [class.badge-warning]="!companyProfileDraft().emailDelivery.enabled">
+              @if (companyProfileDraft().emailDelivery.enabled) { Attiva } @else { Disattiva }
+            </span>
+          </span>
+        </h2>
+        <p class="text-muted">Configura una casella separata da quella di accesso al gestionale per preventivi,
+          comunicazioni e invii automatici. I provider più comuni arrivano già precompilati; se non trovi il tuo, usa
+          <strong>Custom SMTP</strong>.
+        </p>
+
+        <div class="detail-note">
+          <span>Come funziona</span>
+          <p>Con <strong>Abilita email dal gestionale</strong> attivo e i dati SMTP corretti, il pulsante
+            <strong>Invia</strong> spedisce davvero l'email. Per Gmail, Apple o Yahoo serve una
+            <strong>password per app</strong>. In locale l'invio passa dal server di stato su
+            <code [textContent]="'http://localhost:4202'"></code> (avviato con <strong>npm run start:lan</strong>); se
+            non è attivo, il gestionale apre il client di posta come fallback.
+          </p>
+        </div>
+
+        <div class="settings-email-provider-groups">
+          @for (group of emailProviderGroups(); track group.key) {
+          <div class="settings-email-provider-group">
+            <span class="detail-subtitle">{{ group.label }}</span>
+            <div class="settings-email-provider-list">
+              @for (provider of group.items; track provider.code) {
+              <button type="button" class="chip"
+                [class.active]="companyProfileDraft().emailDelivery.providerCode === provider.code"
+                [attr.aria-pressed]="companyProfileDraft().emailDelivery.providerCode === provider.code"
+                (click)="selectEmailProviderPreset(provider.code)">
+                {{ provider.label }}
+              </button>
+              }
+            </div>
+          </div>
+          }
+        </div>
+
+        <div class="op-form op-form-spaced">
+          <label class="wide pos-inline-label pos-inline-label-full pos-company-check">
+            <span>Abilita email dal gestionale</span>
+            <input type="checkbox" [checked]="companyProfileDraft().emailDelivery.enabled"
+              (change)="updateEmailDeliveryBoolean('enabled', $event)">
+          </label>
+          <label>
+            <span>Provider selezionato</span>
+            <input type="text" [value]="companyProfileDraft().emailDelivery.providerLabel" readonly>
+          </label>
+          <label>
+            <span>Autenticazione</span>
+            <input type="text" [value]="emailAuthModeLabel(companyProfileDraft().emailDelivery.authMode)" readonly>
+          </label>
+          <label>
+            <span>Nome mittente</span>
+            <input type="text" [value]="companyProfileDraft().emailDelivery.senderName"
+              (change)="updateEmailDeliverySetting('senderName', $event)" placeholder="Es. AudioMax Preventivi">
+          </label>
+          <label>
+            <span>Email mittente</span>
+            <input type="email" [value]="companyProfileDraft().emailDelivery.senderEmail"
+              (change)="updateEmailDeliverySetting('senderEmail', $event)" placeholder="preventivi@azienda.it">
+          </label>
+          <label>
+            <span>Reply-To</span>
+            <input type="email" [value]="companyProfileDraft().emailDelivery.replyToEmail"
+              (change)="updateEmailDeliverySetting('replyToEmail', $event)"
+              placeholder="risposte@azienda.it (opzionale)">
+          </label>
+          <label>
+            <span>SMTP host</span>
+            <input type="text" [value]="companyProfileDraft().emailDelivery.smtpHost"
+              (change)="updateEmailDeliverySetting('smtpHost', $event)" placeholder="smtp.provider.it">
+          </label>
+          <label>
+            <span>Porta</span>
+            <input type="number" min="1" step="1" [value]="companyProfileDraft().emailDelivery.smtpPort"
+              (change)="updateEmailDeliveryNumber('smtpPort', $event)" placeholder="587">
+          </label>
+          <label class="pos-inline-label">
+            <span>Usa SSL / TLS implicito</span>
+            <input type="checkbox" [checked]="companyProfileDraft().emailDelivery.smtpSecure"
+              (change)="updateEmailDeliveryBoolean('smtpSecure', $event)">
+          </label>
+          <label>
+            <span>Username SMTP</span>
+            <input type="text" [value]="companyProfileDraft().emailDelivery.smtpUsername"
+              (change)="updateEmailDeliverySetting('smtpUsername', $event)" placeholder="Di solito l’indirizzo email">
+          </label>
+          <label>
+            <span>Password SMTP</span>
+            <input type="password" [value]="companyProfileDraft().emailDelivery.smtpPassword"
+              (change)="updateEmailDeliverySetting('smtpPassword', $event)" placeholder="Password o password per app">
+          </label>
+        </div>
+
+        @if (selectedEmailProviderPreset(); as preset) {
+        <div class="detail-note">
+          <span>Preset {{ preset.label }}</span>
+          <p>{{ preset.note }}</p>
+        </div>
+        }
+      </div>
+
+      <div class="op-card">
+        <h2 class="op-card-title">
+          🧩 Template email
+          <span class="op-card-title-right">
+            <button type="button" class="btn-sm btn-primary-sm" (click)="addEmailTemplate('generico')">+ Nuovo
+              template</button>
+          </span>
+        </h2>
+        <p class="text-muted">Crea testi riutilizzabili per i preventivi, per l'invio delle ore all'ufficio buste paga
+          e per le comunicazioni generiche. Inserisci i <strong>codici segnaposto</strong>: vengono sostituiti con i
+          dati reali al momento dell'invio (es. <code [textContent]="'{{mese}}'"></code> e
+          <code [textContent]="'{{anno}}'"></code> per le ore del mese).
+        </p>
+
+        <div class="settings-email-template-tabs">
+          @for (tpl of emailTemplates(); track tpl.id) {
+          <button type="button" class="chip" [class.active]="selectedEmailTemplate()?.id === tpl.id"
+            [attr.aria-pressed]="selectedEmailTemplate()?.id === tpl.id" (click)="selectEmailTemplate(tpl.id)">
+            {{ tpl.name }}
+          </button>
+          } @empty {
+          <span class="text-muted">Nessun template: creane uno con "+ Nuovo template".</span>
+          }
+        </div>
+
+        @if (selectedEmailTemplate(); as tpl) {
+        <div class="op-form op-form-spaced">
+          <label>
+            <span>Nome template</span>
+            <input type="text" [value]="tpl.name" (input)="updateEmailTemplateField('name', $event)">
+          </label>
+          <label>
+            <span>Tipologia</span>
+            <select [value]="tpl.kind" (change)="updateEmailTemplateKind($event)">
+              @for (kind of EMAIL_TEMPLATE_KINDS; track kind.kind) {
+              <option [value]="kind.kind">{{ kind.label }}</option>
+              }
+            </select>
+          </label>
+          <label class="wide-field">
+            <span>Oggetto</span>
+            <input #emailTemplateSubject type="text" [value]="tpl.subject"
+              (input)="updateEmailTemplateField('subject', $event)" (focus)="focusEmailTemplateField('subject')"
+              [placeholder]="'Es. Preventivo {{numero_preventivo}}'">
+          </label>
+          <label class="wide-field">
+            <span>Corpo email</span>
+            <textarea #emailTemplateBody rows="8" [value]="tpl.body" (input)="updateEmailTemplateField('body', $event)"
+              (focus)="focusEmailTemplateField('body')"
+              placeholder="Scrivi il testo del template e inserisci i codici segnaposto."></textarea>
+          </label>
+        </div>
+
+        <div class="settings-email-placeholders">
+          @for (group of EMAIL_TEMPLATE_PLACEHOLDERS; track group.group) {
+          <div class="settings-email-placeholder-group">
+            <span class="detail-subtitle">{{ group.group }}</span>
+            <div class="settings-email-provider-list">
+              @for (ph of group.items; track ph.code) {
+              <button type="button" class="chip" [title]="ph.label" (click)="insertEmailPlaceholder(ph.code)">
+                {{ ph.code }}
+              </button>
+              }
+            </div>
+          </div>
+          }
+          <p class="settings-email-placeholder-hint">I codici vengono inseriti nel campo in cui stai scrivendo
+            (oggetto o corpo).</p>
+        </div>
+
+        <div class="settings-email-template-footer">
+          <button type="button" class="btn-ghost btn-tiny" (click)="previewSelectedEmailTemplate()">Anteprima</button>
+          <button type="button" class="btn-ghost btn-tiny" (click)="removeEmailTemplate(tpl.id)">Elimina
+            template</button>
+        </div>
+
+        @if (emailTemplatePreviewValue(); as preview) {
+        <div class="detail-note">
+          <span>Anteprima con i dati correnti</span>
+          <p><strong>Oggetto:</strong> {{ preview.subject }}</p>
+          <p class="settings-email-preview-body">{{ preview.body }}</p>
+        </div>
+        }
+        }
+      </div>
+
+      <div class="op-card">
+        <h2 class="op-card-title">✉️ Componi email</h2>
+        <p class="text-muted">Pagina rapida per inviare una comunicazione di testo: si apre il client di posta con il
+          messaggio già pronto, senza dover scrivere tutto da capo.</p>
+        <div class="op-form op-form-spaced">
+          <label>
+            <span>Destinatario</span>
+            <input type="email" [value]="emailComposeTo()" (input)="updateEmailComposeField('to', $event)"
+              placeholder="destinatario@email.it">
+          </label>
+          <label>
+            <span>Usa un template</span>
+            <select (change)="applyComposeTemplate($any($event.target).value)">
+              <option value="">— Nessun template —</option>
+              @for (tpl of emailTemplates(); track tpl.id) {
+              <option [value]="tpl.id">{{ tpl.name }}</option>
+              }
+            </select>
+          </label>
+          <label class="wide-field">
+            <span>Oggetto</span>
+            <input type="text" [value]="emailComposeSubject()" (input)="updateEmailComposeField('subject', $event)"
+              placeholder="Oggetto dell'email">
+          </label>
+          <label class="wide-field">
+            <span>Messaggio</span>
+            <textarea rows="6" [value]="emailComposeBody()" (input)="updateEmailComposeField('body', $event)"
+              placeholder="Scrivi il testo dell'email."></textarea>
+          </label>
+        </div>
+        <div class="settings-form-actions">
+          <span class="settings-form-status">L'invio apre il client di posta impostato sul dispositivo.</span>
+          <button type="button" class="btn-ghost" (click)="clearEmailCompose()">Pulisci</button>
+          <button type="button" class="btn-primary" (click)="sendComposeEmail()">Invia email</button>
+        </div>
+      </div>
+
+      <div class="settings-form-actions">
+        @if (companyProfileDirty()) {
+        <span class="settings-form-status is-dirty">● Modifiche non salvate</span>
+        } @else {
+        <span class="settings-form-status">Nessuna modifica in sospeso</span>
+        }
+        <button type="button" class="btn-ghost" [disabled]="!companyProfileDirty()"
+          (click)="cancelCompanyProfileEdits()">Annulla</button>
+        <button type="button" class="btn-primary" [disabled]="!companyProfileDirty()"
+          (click)="saveCompanyProfile()">Salva configurazione email</button>
       </div>
       }
 
@@ -13728,7 +14066,6 @@
                   placeholder="Numero cellulare / WhatsApp"></label>
               <label><span>Email</span><input type="email" formControlName="email"
                   placeholder="nome@dominio.it"></label>
-              <label><span>Città</span><input type="text" formControlName="city" placeholder="Città"></label>
             </div>
           </section>
 
@@ -13765,8 +14102,42 @@
               <p class="form-section-hint">Recapiti di spedizione e installazione</p>
             </header>
             <div class="form-grid">
-              <label><span>Indirizzo</span><input type="text" formControlName="address"
-                  placeholder="Via e numero civico" autocomplete="address-line1"></label>
+              <label class="wide-field"><span>Città</span>
+                <input type="text" formControlName="city" placeholder="Es. Torino"
+                  autocomplete="address-level2" (input)="onClientCityInput($event)">
+                @if (cityLookupLoading()) { <small class="field-hint">Ricerca CAP e provincia…</small> }
+              </label>
+              <label class="address-province"><span>Provincia</span><input type="text" formControlName="province"
+                  placeholder="Es. TO" maxlength="2" autocomplete="address-level1"></label>
+              <label class="address-cap"><span>CAP</span>
+                <input type="text" formControlName="postalCode" placeholder="Es. 10121" maxlength="5"
+                  inputmode="numeric" autocomplete="postal-code" (change)="onClientPostalCodeChange($event)">
+                @if (capLookupLoading()) { <small class="field-hint">Ricerca comune…</small> }
+              </label>
+              <label><span>Via</span><input type="text" formControlName="street"
+                  placeholder="Es. Via Roma" autocomplete="address-line1"></label>
+              <label class="address-number"><span>N. civico</span><input type="text" formControlName="streetNumber"
+                  placeholder="Es. 12" autocomplete="address-line2"></label>
+              @if (cityLookupMatches().length > 1) {
+              <label class="wide-field"><span>Comune (più CAP per questa città)</span>
+                <select (change)="selectComuneCapByIndex($any($event.target).value)">
+                  <option value="">Seleziona CAP e provincia…</option>
+                  @for (match of cityLookupMatches(); track $index) {
+                  <option [value]="$index">{{ match.comune }} ({{ match.sigla }}) · CAP {{ match.cap }}</option>
+                  }
+                </select>
+              </label>
+              }
+              @if (capLookupMatches().length > 1) {
+              <label class="wide-field"><span>Comune (più risultati per questo CAP)</span>
+                <select (change)="selectCapComuneByIndex($any($event.target).value)">
+                  <option value="">Seleziona il comune…</option>
+                  @for (comune of capLookupMatches(); track $index) {
+                  <option [value]="$index">{{ comune.comune }} ({{ comune.sigla }})</option>
+                  }
+                </select>
+              </label>
+              }
             </div>
           </section>
 
@@ -13799,33 +14170,19 @@
             <header class="form-section-head">
               <span class="form-section-icon">🔒</span>
               <h3 class="form-section-title">Privacy e consensi</h3>
-              <p class="form-section-hint">Archivio e invio WhatsApp</p>
+              <p class="form-section-hint">Consensi GDPR e canale di invio</p>
             </header>
-            <div class="cash-client-dispatch">
-              <span class="detail-subtitle">Invio privacy</span>
-              <div class="cash-client-dispatch-chips">
-                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'whatsapp'"
-                  (click)="setCashPrivacyDispatchChannel('whatsapp')">WhatsApp</button>
-                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'email'"
-                  (click)="setCashPrivacyDispatchChannel('email')">Email</button>
-                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'firma'"
-                  (click)="setCashPrivacyDispatchChannel('firma')">Firma in negozio</button>
-              </div>
-              <div class="cash-client-local-privacy">
-                <span class="detail-subtitle">Link privacy (test locale)</span>
-                <div class="cash-client-local-privacy-row">
-                  <input class="filter-input" type="url" placeholder="Es: http://192.168.1.10:4200"
-                    [value]="privacyBaseUrlOverride()" (input)="updatePrivacyBaseUrlOverride($event)">
-                  <button type="button" class="btn-sm" (click)="resetPrivacyBaseUrlOverride()">Reset</button>
-                </div>
-              </div>
-            </div>
+            @if (cashPrivacyDispatchChannel() === 'whatsapp') {
+            <p class="text-muted privacy-manual-note">Con il link WhatsApp i consensi vengono raccolti online dal
+              cliente: la privacy obbligatoria è la condizione per conservare i dati sul gestionale, mentre marketing e
+              fidelity restano facoltativi e scelti dal cliente. Non serve spuntare nulla manualmente.</p>
+            } @else {
             <div class="pos-privacy-card">
-              <span class="detail-subtitle">Certificazioni privacy</span>
-              <label class="pos-check-row">
+              <span class="detail-subtitle">Consensi raccolti</span>
+              <label class="pos-check-row obbligatorio">
                 <input type="checkbox" [checked]="cashPrivacyNoticeAcknowledged()"
                   (change)="setCashPrivacyNoticeAcknowledged($any($event.target).checked)">
-                <span>Informativa mostrata e registrata</span>
+                <span>Informativa mostrata e registrata (obbligatoria)</span>
               </label>
               <label class="pos-check-row">
                 <input type="checkbox" [checked]="cashPrivacyEmailMarketing()"
@@ -13843,6 +14200,36 @@
                 <span>Consenso fidelity e profilazione commerciale</span>
               </label>
             </div>
+            }
+            <div class="cash-client-dispatch">
+              <span class="detail-subtitle">Canale di raccolta consenso</span>
+              <div class="cash-client-dispatch-chips">
+                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'whatsapp'"
+                  (click)="setCashPrivacyDispatchChannel('whatsapp')">WhatsApp (link)</button>
+                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'email'" disabled
+                  title="Invio privacy via email temporaneamente disattivato"
+                  (click)="setCashPrivacyDispatchChannel('email')">Email (presto)</button>
+                <button type="button" class="chip" [class.active]="cashPrivacyDispatchChannel() === 'firma'"
+                  (click)="setCashPrivacyDispatchChannel('firma')">Firma in negozio (PDF)</button>
+              </div>
+              <p class="text-muted">Al salvataggio del contatto: <strong>WhatsApp</strong> apre la chat col link privacy
+                online; <strong>Firma in negozio</strong> genera il documento A4 da stampare e firmare.</p>
+            </div>
+            @if (cashPrivacyDispatchChannel() === 'firma') {
+            <div class="privacy-upload-row">
+              <label class="btn-sm privacy-upload-label">
+                📎 Allega documento firmato
+                <input type="file" accept="image/*,application/pdf,.pdf,.png,.jpg,.jpeg" hidden
+                  (change)="onFirmaDocumentoSelected($event)">
+              </label>
+              @if (firmaDocumentoPendente(); as documento) {
+              <span class="text-muted">Allegato pronto: {{ documento.fileName }}</span>
+              <button type="button" class="btn-sm" (click)="rimuoviFirmaDocumento()">Rimuovi</button>
+              } @else {
+              <span class="text-muted">Foto/scan della firma raccolta in negozio (JPG, PNG, PDF).</span>
+              }
+            </div>
+            }
           </section>
 
           <section class="form-section">

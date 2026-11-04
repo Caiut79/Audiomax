@@ -5,7 +5,7 @@ import { BrowserStorageService } from './browser-storage.service';
 export type RemoteDispatchChannel = 'whatsapp' | 'email' | 'firma';
 
 export interface PrivacyDispatchResult {
-  status: 'success' | 'missing-link' | 'invalid-phone' | 'invalid-email' | 'blocked';
+  status: 'success' | 'missing-link' | 'invalid-phone' | 'invalid-email' | 'blocked' | 'local-only';
   absoluteConsentUrl: string;
 }
 
@@ -40,8 +40,13 @@ export class PrivacyDispatchService {
     clientEmail: string;
     remoteConsentUrl: string | null;
     dispatchChannel: RemoteDispatchChannel;
+    /**
+     * URL pubblico del gestionale (da Impostazioni → Dati Azienda). Se presente
+     * ha priorità sull'override locale, così il link inviato al cliente è online.
+     */
+    baseUrl?: string;
   }): PrivacyDispatchResult {
-    const absoluteConsentUrl = this.buildAbsoluteUrl(options.remoteConsentUrl ?? '');
+    const absoluteConsentUrl = this.buildAbsoluteUrl(options.remoteConsentUrl ?? '', options.baseUrl);
 
     if (!options.remoteConsentUrl) {
       return {
@@ -86,6 +91,15 @@ export class PrivacyDispatchService {
       };
     }
 
+    // Lasciamo comunque aprire WhatsApp/mail anche in locale, cosi` si puo`
+    // vedere il messaggio generato. Segnaliamo pero` che il link resta interno.
+    if (this.isLoopbackUrl(absoluteConsentUrl)) {
+      return {
+        status: 'local-only',
+        absoluteConsentUrl,
+      };
+    }
+
     return {
       status: 'success',
       absoluteConsentUrl,
@@ -122,7 +136,16 @@ export class PrivacyDispatchService {
     return !!opened;
   }
 
-  buildAbsoluteUrl(pathOrUrl: string): string {
+  isLoopbackUrl(url: string): boolean {
+    try {
+      const parsed = new URL(url);
+      return this.isLoopbackHost(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  buildAbsoluteUrl(pathOrUrl: string, baseUrl?: string): string {
     if (!pathOrUrl) {
       return '';
     }
@@ -131,9 +154,70 @@ export class PrivacyDispatchService {
       return pathOrUrl;
     }
 
-    const override = this.baseUrlOverride().trim().replace(/\/+$/, '');
-    const origin =
-      override || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    const origin = this.resolveShareOrigin(baseUrl);
     return `${origin}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+  }
+
+  private resolveShareOrigin(baseUrl?: string): string {
+    const explicitBaseUrl = this.normalizeBaseUrl(baseUrl);
+    const overrideBaseUrl = this.normalizeBaseUrl(this.baseUrlOverride());
+    const browserOrigin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? this.normalizeBaseUrl(window.location.origin)
+        : '';
+
+    // Preferiamo sempre il primo origin non-loopback disponibile: evita di
+    // spedire ai clienti un link basato su localhost quando l'app e` aperta da LAN.
+    const preferred =
+      [explicitBaseUrl, overrideBaseUrl, browserOrigin].find(
+        (candidate) => candidate && !this.isLoopbackUrl(candidate),
+      ) ||
+      explicitBaseUrl ||
+      overrideBaseUrl ||
+      browserOrigin;
+
+    return preferred || 'http://localhost';
+  }
+
+  private normalizeBaseUrl(value?: string | null): string {
+    const normalized = (value ?? '').trim().replace(/\/+$/, '');
+    if (!normalized) {
+      return '';
+    }
+
+    if (/^https?:\/\//i.test(normalized)) {
+      return normalized;
+    }
+
+    // Se l'utente salva "localhost:4200" o "192.168.x.x:4200" senza schema,
+    // forziamo http per evitare che il browser tenti https e fallisca con SSL.
+    if (this.looksLikeLocalOrLan(normalized)) {
+      return `http://${normalized}`;
+    }
+
+    // Per domini pubblici senza schema preferiamo https.
+    return `https://${normalized}`;
+  }
+
+  private isLoopbackHost(hostname: string): boolean {
+    const normalized = (hostname ?? '').trim().toLowerCase();
+    return (
+      normalized === 'localhost' ||
+      normalized === '0.0.0.0' ||
+      normalized === '127.0.0.1' ||
+      normalized === '::1'
+    );
+  }
+
+  private looksLikeLocalOrLan(value: string): boolean {
+    const normalized = value.trim().toLowerCase();
+    return (
+      normalized.startsWith('localhost') ||
+      normalized.startsWith('0.0.0.0') ||
+      normalized.startsWith('127.') ||
+      normalized.startsWith('192.168.') ||
+      normalized.startsWith('10.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(normalized)
+    );
   }
 }
