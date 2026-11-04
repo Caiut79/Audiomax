@@ -42,6 +42,7 @@ import {
   CashTransactionLine,
   CashTransactionRecord,
   ClientBillingProfile,
+  ClientPrivacyArchiveRecord,
   ClientRecord,
   CompanyProfileRecord,
   EmailDeliveryAuthMode,
