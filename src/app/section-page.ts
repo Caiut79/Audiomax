@@ -19333,7 +19333,7 @@ ${paymentXml}
       kind: record.privacyProfile.billingProfile?.kind ?? 'privato',
       name: record.name,
       phone: record.phone,
-      email: record.email,
+      email: this.printablePrivacyEmail(record.email),
       city: record.city,
       // Per i contatti storici senza indirizzo strutturato si riporta l'indirizzo
       // completo nel campo "Via", così non va perso durante la modifica.
@@ -22900,12 +22900,21 @@ ${paymentXml}
   }
 
   protected detailClientEmail(value: string | null | undefined): string {
-    return this.printablePrivacyEmail(value) || 'Non inserito';
+    return this.printablePrivacyEmail(value);
   }
 
   protected remoteSignedPrivacyDocument(cliente: ClientRecord): ClientPrivacyArchiveRecord | null {
     return (
-      cliente.privacyProfile.archive.find((entry) => entry.type === 'consenso-firmato') ?? null
+      cliente.privacyProfile.archive
+        .slice()
+        .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+        .find(
+          (entry) =>
+            entry.type === 'consenso-firmato' ||
+            (entry.channel === 'link-remoto' &&
+              entry.mimeType === 'application/pdf' &&
+              entry.status === 'confermato'),
+        ) ?? null
     );
   }
 

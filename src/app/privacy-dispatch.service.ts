@@ -4,6 +4,10 @@ import { BrowserStorageService } from './browser-storage.service';
 
 export type RemoteDispatchChannel = 'whatsapp' | 'email' | 'firma';
 
+// Dominio pubblico del gestionale usato come fallback dall'app desktop
+// impacchettata: evita di inviare ai clienti link privacy basati su 127.0.0.1.
+const DESKTOP_PUBLIC_PRIVACY_BASE_URL = 'https://audiomaxcrm.vercel.app';
+
 export interface PrivacyDispatchResult {
   status: 'success' | 'missing-link' | 'invalid-phone' | 'invalid-email' | 'blocked' | 'local-only';
   absoluteConsentUrl: string;
@@ -168,15 +172,22 @@ export class PrivacyDispatchService {
 
     // Preferiamo sempre il primo origin non-loopback disponibile: evita di
     // spedire ai clienti un link basato su localhost quando l'app e` aperta da LAN.
-    const preferred =
-      [explicitBaseUrl, overrideBaseUrl, browserOrigin].find(
-        (candidate) => candidate && !this.isLoopbackUrl(candidate),
-      ) ||
-      explicitBaseUrl ||
-      overrideBaseUrl ||
-      browserOrigin;
+    const preferred = [explicitBaseUrl, overrideBaseUrl, browserOrigin].find(
+      (candidate) => candidate && !this.isLoopbackUrl(candidate),
+    );
 
-    return preferred || 'http://localhost';
+    if (preferred) {
+      return preferred;
+    }
+
+    // L'app desktop serve Angular da un piccolo server locale interno
+    // (127.0.0.1:43117-43124). In quel contesto i link condivisi devono puntare
+    // al gestionale online e non all'origine locale della finestra Electron.
+    if (this.isDesktopLocalOrigin(browserOrigin)) {
+      return DESKTOP_PUBLIC_PRIVACY_BASE_URL;
+    }
+
+    return explicitBaseUrl || overrideBaseUrl || browserOrigin || 'http://localhost';
   }
 
   private normalizeBaseUrl(value?: string | null): string {
@@ -219,5 +230,17 @@ export class PrivacyDispatchService {
       normalized.startsWith('10.') ||
       /^172\.(1[6-9]|2\d|3[0-1])\./.test(normalized)
     );
+  }
+
+  private isDesktopLocalOrigin(value: string): boolean {
+    try {
+      const parsed = new URL(value);
+      return (
+        parsed.hostname === '127.0.0.1' &&
+        /^431(1[7-9]|2[0-4])$/.test(parsed.port)
+      );
+    } catch {
+      return false;
+    }
   }
 }
