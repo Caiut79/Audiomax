@@ -11,13 +11,57 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const stateFile = path.join(__dirname, '.audiomax-state.json');
 const PORT = 4202;
 
+// Token condiviso OPZIONALE (spento di default).
+// Impostandolo all'avvio (es. AUDIOMAX_LAN_TOKEN=una-chiave-lunga npm run start:lan)
+// il server accetta solo richieste che presentano l'header "x-audiomax-token".
+// Se non è impostato, il comportamento resta identico a prima.
+const LAN_TOKEN = String(process.env.AUDIOMAX_LAN_TOKEN || '').trim();
+
+/**
+ * True se l'origine della richiesta è un dispositivo della rete locale
+ * (PC del negozio o telefono). Serve a NON aprire il CORS a "qualsiasi sito":
+ * un sito web malevolo aperto sul PC non deve poter leggere o riscrivere i dati.
+ */
+function isAllowedOrigin(origin) {
+    if (!origin) return false;
+    try {
+        const hostname = new URL(origin).hostname;
+        return (
+            hostname === 'localhost' ||
+            hostname === '127.0.0.1' ||
+            hostname.startsWith('192.168.') ||
+            hostname.startsWith('10.') ||
+            /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(hostname)
+        );
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Applica gli header CORS SOLO quando la richiesta arriva da un indirizzo locale.
+ * In tutti gli altri casi (siti web esterni) non vengono inviati header CORS,
+ * quindi il browser blocca la lettura della risposta.
+ */
+function applyCors(req, res) {
+    const origin = req.headers.origin;
+    if (isAllowedOrigin(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-audiomax-token');
+}
+
+/** True se la richiesta è autorizzata (token corretto oppure protezione non attiva). */
+function isAuthorized(req) {
+    if (!LAN_TOKEN) return true;
+    const provided = String(req.headers['x-audiomax-token'] || '');
+    return provided === LAN_TOKEN;
+}
+
 function sendJson(res, status, data) {
-    res.writeHead(status, {
-        'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
-    });
+    res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(data));
 }
 
@@ -153,14 +197,19 @@ async function handleSendEmail(req, res) {
 const server = http.createServer((req, res) => {
     const url = req.url || '';
 
+    // CORS: header inviati solo ai dispositivi della rete locale (mai a "*").
+    applyCors(req, res);
+
     // Preflight CORS comune a tutti gli endpoint /api
     if (req.method === 'OPTIONS') {
-        res.writeHead(204, {
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type',
-        });
+        res.writeHead(204);
         res.end();
+        return;
+    }
+
+    // Protezione opzionale con token condiviso: se attiva, ogni /api la richiede.
+    if (!isAuthorized(req)) {
+        sendJson(res, 401, { ok: false, error: 'Non autorizzato' });
         return;
     }
 
@@ -179,10 +228,7 @@ const server = http.createServer((req, res) => {
     if (req.method === 'GET') {
         if (fs.existsSync(stateFile)) {
             const content = fs.readFileSync(stateFile, 'utf-8');
-            res.writeHead(200, {
-                'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*',
-            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(content);
         } else {
             sendJson(res, 404, {});
@@ -230,4 +276,10 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, '0.0.0.0', () => {
     console.log(`State sync server in ascolto su http://0.0.0.0:${PORT}/api/state`);
     console.log(`Invio email SMTP disponibile su http://0.0.0.0:${PORT}/api/send-email`);
+    // Stato della protezione: chiaro a colpo d'occhio se il token è richiesto.
+    console.log(
+        LAN_TOKEN
+            ? 'Protezione token ATTIVA: le richieste devono includere l\'header x-audiomax-token.'
+            : 'Protezione token non attiva (uso solo rete locale). Imposta AUDIOMAX_LAN_TOKEN per abilitarla.',
+    );
 });

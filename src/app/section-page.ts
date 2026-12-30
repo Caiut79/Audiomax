@@ -10,9 +10,19 @@ import {
   effect,
   inject,
   signal,
+  untracked,
 } from '@angular/core';
 import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
-import { FormArray, FormBuilder, FormGroup, FormsModule, ReactiveFormsModule, Validators } from '@angular/forms';
+import {
+  AbstractControl,
+  FormArray,
+  FormBuilder,
+  FormGroup,
+  FormsModule,
+  ReactiveFormsModule,
+  ValidationErrors,
+  Validators,
+} from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { map, merge, startWith } from 'rxjs';
 // ✅ Fix ISS-29: import del servizio storage centralizzato SSR-safe
@@ -31,10 +41,9 @@ import { FormDraftService } from './form-draft.service';
 import { PrivacyDispatchService } from './privacy-dispatch.service';
 import { CapComune, CapLookupService, ComuneCapMatch } from './cap-lookup.service';
 import { CompressedFile, PrivacyDocumentService } from './privacy-document.service';
-import { UiDialogDirective } from './ui-dialog.directive';
+import { UiBackdropCloseDirective, UiDialogDirective } from './ui-dialog.directive';
 import {
   AppointmentRecord,
-  CashFiscalSettings,
   CashOperatorRecord,
   CashPaymentSplit,
   CashRegisterProductRecord,
@@ -65,6 +74,7 @@ import {
   QuoteLineRecord,
   QuoteRecord,
   ServiceTicketRecord,
+  StoreWeekdayKey,
   WarehouseLotRecord,
   WarehouseMovementRecord,
   WarehousePurchaseRecord,
@@ -78,6 +88,76 @@ import {
   ClientAuthorizationState,
 } from './crm-runtime-data';
 import { crmSections } from './crm-sections';
+import { lanSyncToken } from './supabase.config';
+
+/**
+ * Validatore fiscale italiano per "Partita IVA / Codice Fiscale".
+ *
+ * Accetta:
+ *  - Partita IVA: 11 cifre (prefisso "IT" facoltativo) con verifica reale del
+ *    carattere di controllo (algoritmo ufficiale).
+ *  - Codice Fiscale persona fisica: struttura standard a 16 caratteri
+ *    (6 lettere + 2 cifre + lettera mese + 2 cifre + lettera + 3 cifre + lettera).
+ *
+ * Rifiuta i valori formalmente errati che il vecchio pattern
+ * `^(IT)?[0-9A-Z]{11,16}$` accettava (es. P.IVA con check-digit sbagliato).
+ * Il campo resta facoltativo: vuoto = valido.
+ */
+function validateItalianTaxId(control: AbstractControl): ValidationErrors | null {
+  const raw = String(control.value ?? '').trim().toUpperCase().replace(/[\s._-]/g, '');
+  if (!raw) {
+    return null;
+  }
+
+  // Prefisso "IT" ammesso solo davanti a una Partita IVA numerica.
+  const senzaPrefisso = raw.replace(/^IT(?=\d{11}$)/, '');
+
+  // Partita IVA: 11 cifre, con check-digit verificato.
+  if (/^\d{11}$/.test(senzaPrefisso)) {
+    return isPartitaIvaValida(senzaPrefisso) ? null : { taxId: true };
+  }
+
+  // Codice Fiscale persona fisica: struttura a 16 caratteri.
+  if (/^[A-Z]{6}\d{2}[ABCDEHLMPRST]\d{2}[A-Z]\d{3}[A-Z]$/.test(senzaPrefisso)) {
+    return null;
+  }
+
+  return { taxId: true };
+}
+
+/** Verifica il carattere di controllo di una Partita IVA italiana a 11 cifre. */
+function isPartitaIvaValida(partitaIva: string): boolean {
+  let somma = 0;
+  for (let indice = 0; indice < 10; indice += 1) {
+    const cifra = Number(partitaIva[indice]);
+    if (indice % 2 === 0) {
+      // Posizioni dispari (1ª, 3ª, …): sommate direttamente.
+      somma += cifra;
+    } else {
+      // Posizioni pari (2ª, 4ª, …): raddoppiate e, se > 9, sottratte di 9.
+      const doppia = cifra * 2;
+      somma += doppia > 9 ? doppia - 9 : doppia;
+    }
+  }
+  return (10 - (somma % 10)) % 10 === Number(partitaIva[10]);
+}
+
+/**
+ * Validatore del numero di telefono: consente cifre e separatori comuni
+ * (+, spazi, trattini, punti, parentesi) ma richiede un numero plausibile di
+ * cifre (6-15), così non accetta stringhe tipo "-------". Vuoto = valido.
+ */
+function validateItalianPhone(control: AbstractControl): ValidationErrors | null {
+  const raw = String(control.value ?? '').trim();
+  if (!raw) {
+    return null;
+  }
+  if (!/^[+0-9\s\-().]+$/.test(raw)) {
+    return { phone: true };
+  }
+  const cifre = raw.replace(/\D/g, '').length;
+  return cifre >= 6 && cifre <= 15 ? null : { phone: true };
+}
 
 interface CashDeskSessionDraft {
   id: string;
@@ -566,7 +646,7 @@ interface PagheNoteRow {
 
 @Component({
   selector: 'app-section-page',
-  imports: [CommonModule, FormsModule, ReactiveFormsModule, RouterLink, UiDialogDirective],
+  imports: [CommonModule, FormsModule, ReactiveFormsModule, RouterLink, UiDialogDirective, UiBackdropCloseDirective],
   templateUrl: './section-page.html',
   styleUrl: './section-page.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -708,7 +788,7 @@ export class SectionPageComponent {
     }
   }
 
-  // Helper: padding a 2 cifre per orari (non posso usare String() direttamene nel template)
+  // Helper: padding a 2 cifre per orari (non posso usare String() direttamente nel template)
   protected _pad2(n: number): string {
     return n.toString().padStart(2, '0');
   }
@@ -921,6 +1001,18 @@ export class SectionPageComponent {
   protected readonly cashQueuedSessions = signal<CashDeskSessionDraft[]>([]);
   protected readonly cashClientModalOpen = signal(false);
   protected readonly cashHistoryModalOpen = signal(false);
+  /** Riepilogo righe aperto a tutto schermo (pulsante "espandi" della colonna destra). */
+  protected readonly cashSummaryExpanded = signal(false);
+  /**
+   * Schermata di pagamento dedicata: si apre dal pulsante "Procedi al pagamento"
+   * e tiene il pagamento separato dal riepilogo per non creare caos visivo.
+   */
+  protected readonly cashPaymentScreenOpen = signal(false);
+  /**
+   * Promemoria insoluti: si alza automaticamente quando si sceglie un cliente
+   * che ha importi da saldare, per non farli passare in secondo piano.
+   */
+  protected readonly cashInsolutoPromptOpen = signal(false);
   /** Popup dedicato all'elenco dei clienti messi in attesa alla cassa */
   protected readonly cashWaitingModalOpen = signal(false);
   protected readonly cashReceiptPreviewModalOpen = signal(false);
@@ -1206,6 +1298,8 @@ export class SectionPageComponent {
 
   // ⚠️ Incapsulamento: `data` service è private. Wrapper computed leggibili dal template.
   protected readonly storeClosingDaysWeekly = computed(() => this.data.storeClosingDaysWeekly());
+  /** Orari di apertura/chiusura per giorno (mattina + pomeriggio) — solo informativi. */
+  protected readonly storeOpeningHours = computed(() => this.data.storeOpeningHours());
   protected readonly storeExtraOpeningDates = computed(() => this.data.storeExtraOpeningDates());
   protected readonly storeBulkClosures = computed(() => this.data.storeBulkClosures());
   // Draft per form inline Apertura Straordinaria (data odierna default)
@@ -1231,6 +1325,52 @@ export class SectionPageComponent {
     this.data.storeClosingDaysWeekly.set(nuovo);
     const info = this.STORE_WEEKDAY_KEYS.find(g => g.key === key)!;
     this.pushToast(`${info.label} ${nuovo[key] ? 'impostato come giorno di chiusura' : 'ripristinato giorno di apertura'}`, 'success');
+  }
+
+  /** Aggiorna una fascia oraria (mattina/pomeriggio) di un giorno della settimana. */
+  protected setStoreOpeningHour(
+    key: StoreWeekdayKey,
+    field: 'amFrom' | 'amTo' | 'pmFrom' | 'pmTo',
+    value: string,
+  ): void {
+    const current = this.data.storeOpeningHours();
+    this.data.storeOpeningHours.set({
+      ...current,
+      [key]: { ...current[key], [field]: value },
+    });
+  }
+
+  /**
+   * Attiva/disattiva l'orario continuato di un giorno.
+   * Continuato: una sola fascia (es. 09:00–19:00). Con pausa: due fasce
+   * (mattina + pomeriggio, es. 09:00–13:00 e 15:00–19:00). Passando a
+   * continuato la seconda fascia viene azzerata per evitare dati incoerenti.
+   */
+  protected toggleStoreContinuity(key: StoreWeekdayKey): void {
+    const current = this.data.storeOpeningHours();
+    const day = current[key];
+    const continuous = !day.continuous;
+    this.data.storeOpeningHours.set({
+      ...current,
+      [key]: continuous
+        ? { ...day, continuous: true, pmFrom: '', pmTo: '' }
+        : { ...day, continuous: false },
+    });
+  }
+
+  /**
+   * Riga di riepilogo leggibile degli orari di un giorno.
+   * Continuato: "09:00–19:00 · continuato". Con pausa: "09:00–13:00 · 15:00–19:00".
+   */
+  protected storeHoursSummary(key: StoreWeekdayKey): string {
+    const h = this.storeOpeningHours()[key];
+    if (h.continuous) {
+      return h.amFrom || h.amTo ? `${h.amFrom || '?'}–${h.amTo || '?'} · continuato` : '—';
+    }
+    const parts: string[] = [];
+    if (h.amFrom || h.amTo) parts.push(`${h.amFrom || '?'}–${h.amTo || '?'}`);
+    if (h.pmFrom || h.pmTo) parts.push(`${h.pmFrom || '?'}–${h.pmTo || '?'}`);
+    return parts.length ? parts.join(' · ') : '—';
   }
 
   /** Aggiunge un giorno di apertura straordinario (sovrascrive chiusura settimanale/bulk). */
@@ -3100,6 +3240,21 @@ export class SectionPageComponent {
     this.cashCart().some((line) => line.excludeFromReceipt),
   );
 
+  // Tutte le voci del carrello sono fuori scontrino: non c'è nulla da stampare.
+  // In questo caso POS, Bonifico e Misto non sono ammessi: resta solo Contanti.
+  protected readonly cashHasOnlyOffReceiptItems = computed(
+    () => this.cashCart().length > 0 && this.cashCart().every((line) => line.excludeFromReceipt),
+  );
+
+  // Vero quando la quota contanti del misto è OBBLIGATA a coincidere con
+  // l'importo fuori scontrino (parte non tracciabile, quindi solo contanti).
+  protected readonly cashMixedCashIsLocked = computed(
+    () =>
+      this.cashPaymentMethod() === 'misto' &&
+      this.cashHasOffReceiptItems() &&
+      !this.cashHasOnlyOffReceiptItems(),
+  );
+
   // Regola speciale: in pagamento MISTO la quota in CONTANTI deve coprire
   // OBBLIGATORIAMENTE almeno il totale delle voci fuori scontrino.
   // Perché le voci fuori scontrino non possono essere pagate elettronicamente
@@ -3108,7 +3263,7 @@ export class SectionPageComponent {
   protected readonly cashMixedCashCoversOffReceipt = computed(() => {
     if (!this.cashHasOffReceiptItems()) return true;
     if (this.cashPaymentMethod() !== 'misto') return true;
-    return Number(this.cashMixedCashAmount().toFixed(2)) >= Number(this.cashHiddenReceiptTotal().toFixed(2));
+    return Number(this.cashMixedCashEffective().toFixed(2)) >= Number(this.cashHiddenReceiptTotal().toFixed(2));
   });
   protected readonly cashEffectiveTotal = computed(() => {
     const pendingTx = this.cashPendingTransaction();
@@ -3161,14 +3316,30 @@ export class SectionPageComponent {
   protected readonly cashCanQueueCurrentSession = computed(
     () => this.cashHasSessionContent() && !this.cashIsSettlingPending(),
   );
+  // Quote effettive del misto. Quando ci sono voci fuori scontrino la quota
+  // contanti è OBBLIGATA a coincidere con il loro importo: qui la calcoliamo
+  // una volta sola, così controlli e salvataggio usano sempre il valore giusto
+  // anche se carrello o prezzi cambiano dopo aver scelto Misto.
+  protected readonly cashMixedCashEffective = computed(() =>
+    this.cashMixedCashIsLocked()
+      ? Math.min(this.roundCurrency(this.cashHiddenReceiptTotal()), this.cashEffectiveTotal())
+      : this.cashMixedCashAmount(),
+  );
+  protected readonly cashMixedElectronicEffective = computed(() =>
+    this.cashMixedCashIsLocked()
+      ? Math.max(this.roundCurrency(this.cashEffectiveTotal() - this.cashMixedCashEffective()), 0)
+      : this.cashMixedElectronicAmount(),
+  );
   protected readonly cashMixedDifference = computed(() =>
-    Number((this.cashEffectiveTotal() - this.cashMixedCashAmount() - this.cashMixedElectronicAmount()).toFixed(2)),
+    Number(
+      (this.cashEffectiveTotal() - this.cashMixedCashEffective() - this.cashMixedElectronicEffective()).toFixed(2),
+    ),
   );
   protected readonly cashMixedIsValid = computed(() =>
     this.cashPaymentMethod() !== 'misto'
       ? true
-      : this.cashMixedCashAmount() >= 0 &&
-      this.cashMixedElectronicAmount() >= 0 &&
+      : this.cashMixedCashEffective() >= 0 &&
+      this.cashMixedElectronicEffective() >= 0 &&
       this.cashMixedElectronicMethod() !== null &&
       this.cashMixedDifference() === 0 &&
       this.cashEffectiveTotal() > 0,
@@ -3194,6 +3365,12 @@ export class SectionPageComponent {
 
     // ═══════════════ REGOLE FUORI SCONTRINO ═══════════════
     if (this.cashHasOffReceiptItems()) {
+      // (0) TUTTO fuori scontrino: nulla da stampare, quindi l'unico
+      //     pagamento ammesso è Contanti (POS/Bonifico/Misto esclusi).
+      if (this.cashHasOnlyOffReceiptItems() && this.cashPaymentMethod() !== 'contanti') {
+        return false;
+      }
+
       // (1) Metodi elettronici PURI (solo POS / solo Bonifico)
       //     = VIETATO emettere scontrino quando ci sono voci escluse,
       //     perché le voci fuori scontrino non possono essere
@@ -3214,6 +3391,12 @@ export class SectionPageComponent {
       return this.cashMixedIsValid();
     }
 
+    // POS e Bonifico non prevedono un "resto": l'importo incassato equivale
+    // sempre al totale, quindi non serve inserire manualmente il ricevuto.
+    if (this.cashPaymentMethod() === 'pos' || this.cashPaymentMethod() === 'bonifico') {
+      return true;
+    }
+
     return this.cashReceivedAmount() >= this.cashEffectiveTotal();
   });
 
@@ -3228,6 +3411,101 @@ export class SectionPageComponent {
       this.cashCartHasAssignedOperators() &&
       !this.cashIsSettlingPending(),
   );
+
+  // Spiega in linguaggio semplice perché il pulsante "Emetti scontrino/fattura"
+  // è disabilitato: aiuta l'operatore alle prime armi a capire cosa manca
+  // prima di poter chiudere lo scontrino.
+  protected readonly cashFinalizeBlockReason = computed(() => {
+    if (this.cashCanFinalizePaidSale()) {
+      return '';
+    }
+
+    if (!this.cashCart().length && !this.cashIsSettlingPending()) {
+      return 'Aggiungi almeno un servizio o un articolo dal catalogo per iniziare.';
+    }
+
+    if (this.cashIsSettlingPending()) {
+      if (!this.cashMixedIsValid()) {
+        return 'Nel pagamento misto le quote devono coprire esattamente il totale.';
+      }
+      if (!this.cashMixedCashCoversOffReceipt()) {
+        return 'Nel misto la quota contanti deve coprire le voci fuori scontrino.';
+      }
+      return '';
+    }
+
+    if (!this.cashHasSelectedOperator()) {
+      return "Seleziona l'operatore al banco.";
+    }
+
+    if (!this.cashCartHasAssignedOperators()) {
+      return 'Assegna un operatore a ogni voce del carrello.';
+    }
+
+    if (this.cashEffectiveTotal() <= 0) {
+      return 'Il totale è zero: aggiungi le voci da incassare.';
+    }
+
+    if (
+      this.cashHasOnlyOffReceiptItems() &&
+      this.cashPaymentMethod() !== 'contanti'
+    ) {
+      return 'Tutto lo scontrino è fuori scontrino: usa solo Contanti (POS, Bonifico e Misto non sono ammessi).';
+    }
+
+    if (
+      this.cashHasOffReceiptItems() &&
+      (this.cashPaymentMethod() === 'pos' || this.cashPaymentMethod() === 'bonifico')
+    ) {
+      return 'Con voci fuori scontrino usa Contanti o Misto, non POS o Bonifico.';
+    }
+
+    if (
+      this.cashHasOffReceiptItems() &&
+      this.cashPaymentMethod() === 'misto' &&
+      !this.cashMixedCashCoversOffReceipt()
+    ) {
+      return 'Nel misto la quota contanti deve coprire le voci fuori scontrino.';
+    }
+
+    if (this.cashPaymentMethod() === 'misto' && !this.cashMixedIsValid()) {
+      return 'Nel pagamento misto le quote devono coprire esattamente il totale.';
+    }
+
+    if (this.cashReceivedAmount() < this.cashEffectiveTotal()) {
+      return 'Il ricevuto è inferiore al totale: inserisci l\'importo completo o usa "Importo esatto".';
+    }
+
+    return '';
+  });
+
+  // Passo corrente del flusso di cassa (1 Cliente, 2 Operatore, 3 Carrello, 4 Incasso).
+  // Restituisce 5 quando tutto è pronto per emettere il documento.
+  protected readonly cashCurrentFlowStep = computed(() => {
+    if (!this.cashHasSelectedClientStep()) return 1;
+    if (!this.cashHasSelectedOperator()) return 2;
+    if (!this.cashCart().length) return 3;
+    if (!this.cashCanFinalizePaidSale() && !this.cashCanMarkAsInsoluto()) return 4;
+    return 5;
+  });
+
+  // Istruzione "adesso fai questo": guida anche chi non ha mai usato una cassa.
+  protected readonly cashFlowHint = computed(() => {
+    switch (this.cashCurrentFlowStep()) {
+      case 1:
+        return "Passo 1 · Scegli il cliente in 'Area cliente' oppure premi 'Cliente di passaggio'.";
+      case 2:
+        return "Passo 2 · Seleziona l'operatore al banco nell'area operatore.";
+      case 3:
+        return 'Passo 3 · Aggiungi servizi o articoli dal catalogo: finiranno nel carrello.';
+      case 4:
+        return this.cashReceivedAmount() < this.cashEffectiveTotal()
+          ? "Passo 4 · Inserisci il ricevuto (o premi 'Importo esatto') e scegli il metodo di pagamento."
+          : "Passo 4 · Tutto pronto: premi 'Emetti scontrino' per chiudere la vendita.";
+      default:
+        return 'Tutto pronto: puoi emettere lo scontrino.';
+    }
+  });
 
   protected readonly implementationPhases = computed(() => [
     `Attivare ${this.content().primaryAction.toLowerCase()} con dati reali e permessi dedicati`,
@@ -3364,27 +3642,54 @@ export class SectionPageComponent {
       },
     ];
   });
-  protected readonly quoteDraftSubtotal = computed(() =>
-    this.quoteDraftLines().reduce((total, line) => {
-      const subtotal = line.quantity * line.unitPrice;
-      const discount = line.discountPercent ? subtotal * (line.discountPercent / 100) : 0;
-      return total + (subtotal - discount);
-    }, 0),
-  );
-  protected readonly quoteDraftVatTotal = computed(() =>
-    this.quoteDraftLines().reduce((total, line) => {
-      const subtotal = line.quantity * line.unitPrice;
-      const discount = line.discountPercent ? subtotal * (line.discountPercent / 100) : 0;
-      const net = subtotal - discount;
+  /**
+   * Calcolo economico di un preventivo (imponibile, sconto, IVA, totale).
+   *
+   * Regola fiscale: lo sconto globale va applicato all'IMPONIBILE e NON al
+   * totale già ivato. Lo sconto viene poi ripartito in modo proporzionale sulle
+   * righe, così l'IVA resta corretta anche con aliquote diverse tra le righe.
+   */
+  private computeQuoteTotals(
+    lines: Array<{ quantity: number; unitPrice: number; discountPercent?: number; vatRate: number }>,
+    discountAmount: number,
+  ): { subtotal: number; discount: number; taxable: number; vat: number; grandTotal: number } {
+    // Imponibile = somma dei netti di riga (già scontati del loro sconto percentuale).
+    const subtotal = lines.reduce((total, line) => {
+      const lordo = line.quantity * line.unitPrice;
+      const scontoRiga = line.discountPercent ? lordo * (line.discountPercent / 100) : 0;
+      return total + (lordo - scontoRiga);
+    }, 0);
+
+    // Lo sconto globale non può superare l'imponibile.
+    const discount = Math.min(Math.max(0, Number(discountAmount) || 0), subtotal);
+    const taxable = subtotal - discount;
+
+    // Ripartizione proporzionale dello sconto per il calcolo dell'IVA per riga.
+    const ratio = subtotal > 0 ? taxable / subtotal : 0;
+    const vat = lines.reduce((total, line) => {
+      const lordo = line.quantity * line.unitPrice;
+      const scontoRiga = line.discountPercent ? lordo * (line.discountPercent / 100) : 0;
+      const nettoRiga = (lordo - scontoRiga) * ratio;
       // Il regime fiscale aziendale può azzerare l'IVA sulle vendite (es. forfettario).
-      return total + net * (this.data.resolveSalesVatRate(line.vatRate) / 100);
-    }, 0),
+      return total + nettoRiga * (this.data.resolveSalesVatRate(line.vatRate) / 100);
+    }, 0);
+
+    return { subtotal, discount, taxable, vat, grandTotal: Math.max(0, taxable + vat) };
+  }
+
+  /** Riepilogo economico del preventivo in bozza (fonte unica per la UI e per il salvataggio). */
+  private readonly quoteDraftTotals = computed(() =>
+    this.computeQuoteTotals(
+      this.quoteDraftLines(),
+      Number(this.quoteForm.controls.discountAmount.value) || 0,
+    ),
   );
-  protected readonly quoteDraftGrandTotal = computed(() => {
-    const subtotalAndVat = this.quoteDraftSubtotal() + this.quoteDraftVatTotal();
-    const discountAmount = this.quoteForm.controls.discountAmount.value || 0;
-    return Math.max(0, subtotalAndVat - discountAmount);
-  });
+
+  protected readonly quoteDraftSubtotal = computed(() => this.quoteDraftTotals().subtotal);
+  /** Sconto globale effettivamente applicato (limitato all'imponibile). */
+  protected readonly quoteDraftDiscount = computed(() => this.quoteDraftTotals().discount);
+  protected readonly quoteDraftVatTotal = computed(() => this.quoteDraftTotals().vat);
+  protected readonly quoteDraftGrandTotal = computed(() => this.quoteDraftTotals().grandTotal);
 
   protected readonly filteredAppointments = computed(() => {
     const query = this.appointmentQuery().trim().toLowerCase();
@@ -3728,11 +4033,6 @@ export class SectionPageComponent {
     { value: 21, label: 'IVA 21%', hint: 'Aliquota storica (fatture antecedenti)' },
     { value: 27, label: 'IVA 27%', hint: 'Aliquota extra (non standard, caso marginale)' },
   ]);
-
-  protected readonly expenseIsReverseChargeOption = Object.freeze({
-    label: 'Reverse Charge (Italia · IVA inversa)',
-    hint: 'Forniture UE/extra UE, operazioni in reverse charge → IVA 0 in fattura',
-  });
 
   // ⭐ Helper toggle UI (template-safe: Angular non supporta if/else/block statement in (click))
   protected setExpenseAlreadyIvato(mode: 'ivato' | 'netto'): void {
@@ -4344,6 +4644,32 @@ export class SectionPageComponent {
       .sort((left, right) => right.dateKey.localeCompare(left.dateKey))
       .slice(0, 8);
   });
+
+  /**
+   * Statistiche di visita del cliente selezionato in cassa, ricavate dallo
+   * storico reale dei documenti emessi (esclusi gli annullati). Servono alla
+   * scheda cliente per mostrare "ultima visita" e "numero visite".
+   */
+  protected readonly cashSelectedClientVisitStats = computed<{
+    visits: number;
+    lastVisit: string | null;
+  } | null>(() => {
+    const client = this.selectedCashClient();
+    if (!client) {
+      return null;
+    }
+
+    // Gli annullati non contano come visita effettiva.
+    const issued = this.cashSelectedClientHistory().transactions.filter(
+      (transaction) => transaction.status !== 'annullato',
+    );
+
+    return {
+      visits: issued.length,
+      // Lo storico è ordinato dal più recente: la prima voce è l'ultima visita.
+      lastVisit: issued.length ? issued[0].createdAt : null,
+    };
+  });
   protected readonly selectedSupplierOrders = computed<SupplierOrderHistoryEntry[]>(() => {
     const supplier = this.selectedSupplier();
     if (!supplier) {
@@ -4804,7 +5130,7 @@ export class SectionPageComponent {
     }
 
     if (this.cashCustomerMode() === 'walk-in') {
-      return 'Banco rapido senza anagrafica';
+      return 'Vendita rapida senza anagrafica: nessun dato cliente salvato';
     }
 
     return 'Cliente libero in lavorazione';
@@ -6029,7 +6355,7 @@ export class SectionPageComponent {
       return this.cashReceivedAmount();
     }
     if (this.cashPaymentMethod() === 'misto') {
-      return this.cashMixedCashAmount();
+      return this.cashMixedCashEffective();
     }
     return this.cashEffectiveTotal();
   });
@@ -6039,9 +6365,11 @@ export class SectionPageComponent {
       return null;
     }
 
+    // Con voci fuori scontrino la quota contanti è quella obbligata
+    // (= importo fuori scontrino); il resto va in elettronico.
     return {
-      contanti: this.cashMixedCashAmount(),
-      elettronico: this.cashMixedElectronicAmount(),
+      contanti: this.cashMixedCashEffective(),
+      elettronico: this.cashMixedElectronicEffective(),
       elettronicoMethod: this.cashMixedElectronicMethod(),
     };
   });
@@ -7917,7 +8245,7 @@ export class SectionPageComponent {
     kind: this.formBuilder.nonNullable.control<'privato' | 'azienda'>('privato'),
     name: ['', Validators.required],
     // ✅ Fix ISS-06: validatore telefono italiano/formato internazionale
-    phone: ['', [Validators.pattern(/^[+0-9\s-.()]{7,20}$/)]],
+    phone: ['', [validateItalianPhone]],
     // ✅ Fix ISS-06: validatore email standard Angular
     email: ['', [Validators.email]],
     city: [''],
@@ -7934,7 +8262,7 @@ export class SectionPageComponent {
     favoriteBrands: [''],
     status: this.formBuilder.nonNullable.control<ClientRecord['status']>('lead'),
     // ✅ Fix ISS-06: validatore partita IVA (IT opzionale + 11 cifre) o Codice Fiscale
-    taxId: ['', [Validators.pattern(/^(IT)?[0-9A-Z]{11,16}$/)]],
+    taxId: ['', [validateItalianTaxId]],
     // ✅ Fix ISS-06: validatore codice SDI (7 caratteri alfanumerici maiuscoli)
     sdiCode: ['', [Validators.pattern(/^[A-Z0-9]{7}$/)]],
     // ✅ Fix ISS-06: validatore PEC (stessa sintassi email, dominio tipico accettato)
@@ -7953,12 +8281,12 @@ export class SectionPageComponent {
     // ✅ Fix ISS-07: sconto non negativo (min 0)
     discountAmount: this.formBuilder.control<number>(0, [Validators.min(0)]),
     // ✅ Fix ISS-06: telefono
-    customerPhone: ['', [Validators.pattern(/^[+0-9\s-.()]{7,20}$/)]],
+    customerPhone: ['', [validateItalianPhone]],
     // ✅ Fix ISS-06: email
     customerEmail: ['', [Validators.email]],
     customerAddress: [''],
     // ✅ Fix ISS-06: IVA/CF
-    customerTaxId: ['', [Validators.pattern(/^(IT)?[0-9A-Z]{11,16}$/)]],
+    customerTaxId: ['', [validateItalianTaxId]],
     // ✅ Fix ISS-06: PEC
     customerPec: ['', [Validators.email]],
     // ✅ Fix ISS-06: SDI
@@ -8200,7 +8528,7 @@ export class SectionPageComponent {
     // ✅ Fix ISS-06: email standard Angular
     email: ['', [Validators.email]],
     // ✅ Fix ISS-06: telefono internazionale
-    phone: ['', [Validators.pattern(/^[+0-9\s-.()]{7,20}$/)]],
+    phone: ['', [validateItalianPhone]],
     supplyType: ['', Validators.required],
     active: [true],
   });
@@ -8281,9 +8609,6 @@ export class SectionPageComponent {
   }
 
   // ============ INIZIO PORTALE DIPENDENTI v1 (mobile-first, 4 moduli) ============
-  /** Chiave storage per ricordare l'ultimo operatore selezionato sul dispositivo */
-  private readonly EP_OPERATOR_STORAGE_KEY = 'audiomax.ep.activeOperatorId';
-
   /** Definizione delle tab del portale (barra sticky inferiore) */
   protected readonly epTabs = [
     { id: 'dashboard' as const, label: 'Home' },
@@ -8367,39 +8692,6 @@ export class SectionPageComponent {
   protected epSetInventoryWriteMode(mode: PortalSettings['inventoryWriteMode']): void {
     this.data.updatePortalSettings({ inventoryWriteMode: mode });
     this.pushToast('Impostazione Portale Dipendenti aggiornata', 'success');
-  }
-
-  /** ID operatore attivo attualmente selezionato (signal + persistenza storage) */
-  protected readonly epActiveOperatorId = (() => {
-    let initial: string | null = null;
-    try {
-      const stored = this.storage.getItem(this.EP_OPERATOR_STORAGE_KEY);
-      initial = typeof stored === 'string' ? stored : null;
-    } catch {
-      initial = null;
-    }
-    return signal<string | null>(initial);
-  })();
-
-  /** Operatore attualmente attivo (computed da signal id + elenco operatori) */
-  protected readonly epActiveOperator = computed(() => {
-    const id = this.epActiveOperatorId();
-    if (!id) return null;
-    return this.data.activeCashOperators().find((o) => o.id === id) ?? null;
-  });
-
-  /** Permette all'utente di cambiare operatore (ritorna all'onboarding) */
-  protected epChangeOperator(): void {
-    this.storage.removeItem(this.EP_OPERATOR_STORAGE_KEY);
-    this.epActiveOperatorId.set(null);
-  }
-
-  /** Seleziona l'operatore per questa sessione e salva nel browser (legacy v1) */
-  protected epSelectOperator(operatorId: string): void {
-    const op = this.data.activeCashOperators().find((o) => o.id === operatorId);
-    if (!op) return;
-    this.storage.setItem(this.EP_OPERATOR_STORAGE_KEY, op.id);
-    this.epActiveOperatorId.set(op.id);
   }
 
   // ============ PORTALE DIPENDENTI v2 - Autenticazione e sessione JIT ============
@@ -8487,7 +8779,16 @@ export class SectionPageComponent {
     try {
       const op = await this.data.verifyEpPortalLogin(String(raw.username).trim(), String(raw.password));
       if (!op) {
-        this.epLoginError.set('Credenziali errate, oppure accesso revocato o non abilitato. Contatta il titolare.');
+        // Rate limiting lato server: se bloccato, mostra un messaggio dedicato.
+        const lockSeconds = this.data.epLoginLockSeconds();
+        if (lockSeconds && lockSeconds > 0) {
+          const minuti = Math.max(1, Math.ceil(lockSeconds / 60));
+          this.epLoginError.set(
+            `Troppi tentativi falliti. Riprova tra ${minuti} ${minuti === 1 ? 'minuto' : 'minuti'}.`,
+          );
+        } else {
+          this.epLoginError.set('Credenziali errate, oppure accesso revocato o non abilitato. Contatta il titolare.');
+        }
         return;
       }
       const expireAt = Date.now() + this.EP_SESSION_TTL_MS;
@@ -8504,6 +8805,8 @@ export class SectionPageComponent {
   /** Logout e pulizia storage. */
   protected epLogout(): void {
     try { this.storage.removeItem(this.EP_SESSION_STORAGE_KEY); } catch { /* ignore */ }
+    // Pulizia della sessione RPC del portale (se attiva) lato servizio.
+    try { this.data.clearEpPortalRpcSession(); } catch { /* ignore */ }
     this.epSession.set(null);
     this.epActiveTab.set('dashboard');
   }
@@ -11866,7 +12169,7 @@ ${paymentXml}
   /** I miei DDT creati (eventualmente filtra per operatore) - ordinati per data decrescente */
   protected readonly epMieiDdt = computed(() => {
     const all = this.data.warehouseDdts();
-    const op = this.epActiveOperator();
+    const op = this.epSessionOperator();
     return all
       // Mostra i DDT dell'operatore collegato e anche quelli creati dal gestionale CRM
       .filter((d) => !op || d.createdByOperatorId === op.id || d.createdByOperatorId === this.crmDdtOperatorId)
@@ -11874,6 +12177,13 @@ ${paymentXml}
   });
 
   protected epDdtSetStatus(ddt: any, next: 'bozza' | 'emesso' | 'consegnato'): void {
+    // 🛡️ Un operatore può cambiare stato solo ai DDT che ha creato (o creati dal CRM).
+    const me = this.epSessionOperator();
+    const proprietario = ddt?.createdByOperatorId === me?.id || ddt?.createdByOperatorId === this.crmDdtOperatorId;
+    if (!me || !proprietario) {
+      this.pushToast('Non puoi modificare il DDT di un altro operatore.', 'error');
+      return;
+    }
     // 🛡️ Conferma per il cambio stato del DDT (modifica)
     const statusLabel = next === 'bozza' ? 'Bozza' : next === 'emesso' ? 'Emesso' : 'Consegnato';
     const msg = `Cambiare lo stato del DDT in "${statusLabel}"?`;
@@ -12045,7 +12355,7 @@ ${paymentXml}
   /** Storico dei miei servizi inviati */
   protected readonly epMieiServizi = computed(() => {
     const all = this.data.pendingServices();
-    const op = this.epActiveOperator();
+    const op = this.epSessionOperator();
     return all
       .filter((s) => (op ? s.createdByOperatorId === op.id : true))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -12304,7 +12614,7 @@ ${paymentXml}
   /** I miei ordini creati */
   protected readonly epMieiOrdini = computed(() => {
     const all = this.data.warehouseOrders();
-    const op = this.epActiveOperator();
+    const op = this.epSessionOperator();
     return all
       .filter((o) => (op ? o.createdByOperatorId === op.id : true))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -12499,12 +12809,22 @@ ${paymentXml}
   protected readonly epOrdersLogDateTo = signal('');
   protected readonly epOrdersLogExpandedId = signal<string | null>(null);
 
-  /** Tutti gli ordini, dal più recente al più vecchio */
-  protected readonly epOrdersLogAll = computed(() =>
-    [...this.data.warehouseOrders()].sort((a, b) =>
-      a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
-    ),
-  );
+  /**
+   * Ordini visibili al tecnico collegato.
+   * 🛡️ Il registro NON deve esporre al dipendente gli ordini di tutta l'azienda:
+   * mostriamo solo i suoi (come già avviene per DDT, servizi e comunicazioni).
+   */
+  protected readonly epOrdersLogAll = computed(() => {
+    const op = this.epSessionOperator();
+    if (!op) {
+      return [];
+    }
+    return [...this.data.warehouseOrders()]
+      .filter((o) => o.createdByOperatorId === op.id)
+      .sort((a, b) =>
+        a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
+      );
+  });
 
   protected readonly epOrdersLogFiltered = computed(() => {
     const filter = this.epOrdersLogFilter();
@@ -12968,6 +13288,18 @@ ${paymentXml}
     contractHoursWeekly: [40, [Validators.min(0), Validators.max(60)]],
   });
 
+  /**
+   * Tipologia in tempo reale del form di creazione dipendente.
+   * Serve a nascondere il campo "Ore settimanali" quando si crea un titolare:
+   * il titolare non ha un monte ore settimanale da contratto.
+   */
+  protected readonly cashOperatorEmploymentType = toSignal(
+    this.cashOperatorForm.controls.employmentType.valueChanges.pipe(
+      startWith(this.cashOperatorForm.controls.employmentType.value),
+    ),
+    { initialValue: this.cashOperatorForm.controls.employmentType.value },
+  );
+
   // ⭐ Payment Provider (Impostazioni → Pagamenti): gestisce l'editor
   protected readonly paymentProviderEditingId = signal<string | null>(null);
   protected readonly paymentProviderForm = this.formBuilder.nonNullable.group({
@@ -13093,6 +13425,23 @@ ${paymentXml}
 
       this.employeeScheduleMonth.set(this.startOfMonthIso(this.toIsoDate(new Date())));
       this.syncAutomaticEmployeeAttendanceForVisibleRange();
+    });
+
+    // Regola fuori scontrino: se TUTTO il carrello è fuori scontrino l'unico
+    // pagamento ammesso è Contanti. Riportiamo qui il metodo per evitare che
+    // resti selezionato POS/Bonifico/Misto (es. dopo aver tolto o marcato
+    // fuori scontrino tutte le voci scontrinate): così non si crea uno stato
+    // senza uscita in cui MISTO è nascosto ma ancora attivo.
+    effect(() => {
+      if (!this.cashHasOnlyOffReceiptItems()) {
+        return;
+      }
+
+      untracked(() => {
+        if (this.cashPaymentMethod() !== 'contanti') {
+          this.setCashPaymentMethod('contanti');
+        }
+      });
     });
 
     // All'apertura di una cella nel planner turni, popola i campi custom editor
@@ -13338,11 +13687,15 @@ ${paymentXml}
 
       let updatedClient = createdClient;
       if (createdClient.privacyProfile.remoteConsentUrl?.startsWith('/privacy-consent/temp-')) {
+        const secret = createdClient.privacyProfile.remoteConsentSecret ?? this.generaPrivacySecret();
         updatedClient = {
           ...createdClient,
           privacyProfile: {
             ...createdClient.privacyProfile,
-            remoteConsentUrl: `/privacy-consent/${createdClient.id}`,
+            remoteConsentSecret: secret,
+            remoteConsentExpiresAt:
+              createdClient.privacyProfile.remoteConsentExpiresAt ?? this.privacyLinkExpiry(),
+            remoteConsentUrl: this.buildPrivacyConsentLink(createdClient.id, secret),
           },
         };
         this.data.updateClient(updatedClient);
@@ -13400,10 +13753,11 @@ ${paymentXml}
       .filter((line) => line.description && line.quantity > 0);
 
     if (normalizedLines.length) {
-      computedValue = normalizedLines.reduce((total, line) => {
-        const net = line.quantity * line.unitPrice;
-        return total + net + net * (line.vatRate / 100);
-      }, 0);
+      // Allineato al riepilogo mostrato in UI: sconto globale sull'imponibile + IVA.
+      computedValue = this.computeQuoteTotals(
+        normalizedLines,
+        Number(payload.discountAmount) || 0,
+      ).grandTotal;
     }
 
     if (payload.serviceId) {
@@ -14905,6 +15259,10 @@ ${paymentXml}
   }
 
   protected closeExpenseModal(): void {
+    // ✅ Fix REV: uscendo dalla finestra si torna in modalità NUOVA spesa,
+    // altrimenti riaprendo dopo una modifica si resterebbe in modalità "Aggiorna spesa".
+    // La bozza resta salvata appositamente, così riaprendo si può continuare il lavoro.
+    this.expenseEditingId.set(null);
     this.expenseModalOpen.set(false);
   }
 
@@ -15488,6 +15846,19 @@ ${paymentXml}
           : line,
       ),
     );
+
+    // Se ora TUTTO il carrello è fuori scontrino, POS/Bonifico/Misto non sono
+    // più ammessi: riportiamo il pagamento a Contanti e riallineiamo il misto.
+    if (this.cashHasOnlyOffReceiptItems()) {
+      this.setCashPaymentMethod('contanti');
+      return;
+    }
+
+    // Se siamo in misto e restano voci fuori scontrino, ricalcoliamo la quota
+    // contanti obbligatoria sul nuovo importo fuori scontrino.
+    if (this.cashMixedCashIsLocked() || (this.cashPaymentMethod() === 'misto' && this.cashHasOffReceiptItems())) {
+      this.syncMixedSplitWithOffReceipt();
+    }
   }
 
   protected updateCashLineUnitPrice(lineId: string, event: Event): void {
@@ -15579,8 +15950,13 @@ ${paymentXml}
     }
 
     let actualPaymentMethod = paymentMethod;
-    const hasOffReceipt = this.cashHasOffReceiptItems();
-    if (hasOffReceipt && actualPaymentMethod !== 'contanti') {
+    // Solo quando TUTTO lo scontrino è fuori scontrino non c'è nulla di
+    // tracciabile: in quel caso l'incasso viene registrato come Contanti.
+    // Se invece convivono voci fuori scontrino e voci scontrinate, il metodo
+    // scelto resta valido (Contanti oppure Misto con la sua suddivisione:
+    // quota contanti = parte fuori scontrino, quota elettronica = parte a
+    // scontrino che finisce sul registratore).
+    if (this.cashHasOnlyOffReceiptItems() && actualPaymentMethod !== 'contanti') {
       actualPaymentMethod = 'contanti';
     }
 
@@ -15603,7 +15979,9 @@ ${paymentXml}
       if (actualPaymentMethod === 'contanti') {
         receivedAmount = this.cashReceivedAmount();
       } else if (actualPaymentMethod === 'misto') {
-        receivedAmount = this.cashMixedCashAmount() + this.cashMixedElectronicAmount();
+        // Usa le quote effettive: con voci fuori scontrino la quota contanti è
+        // obbligata e i due valori "Effective" sono la fonte di verità.
+        receivedAmount = this.cashMixedCashEffective() + this.cashMixedElectronicEffective();
       }
     }
 
@@ -15723,17 +16101,17 @@ ${paymentXml}
       this.cashMixedCashAmount.set(0);
       this.cashMixedElectronicAmount.set(0);
       this.cashMixedElectronicMethod.set('bancomat');
+      // POS e Bonifico non hanno un "resto": l'importo incassato coincide con
+      // il totale, così mostriamo subito la cifra giusta e la chiusura è pronta.
+      if ((method === 'pos' || method === 'bonifico') && this.cashEffectiveTotal() > 0) {
+        this.cashReceivedAmount.set(this.roundCurrency(this.cashEffectiveTotal()));
+      }
     } else {
       // Quando passi a MISTO: se ci sono voci fuori scontrino
-      // prepopola la quota CONTANTI = importo fuori scontrino
-      // (obbligo di legge) e il resto lo mette in elettronico.
+      // la quota CONTANTI è obbligata = importo fuori scontrino (non
+      // tracciabile) e il resto va in elettronico. Il campo resta bloccato.
       if (this.cashHasOffReceiptItems() && this.cashEffectiveTotal() > 0) {
-        const minCash = this.cashHiddenReceiptTotal();
-        const cash = Math.max(minCash, this.cashMixedCashAmount());
-        const electronic = Math.max(Number((this.cashEffectiveTotal() - cash).toFixed(2)), 0);
-        this.cashMixedCashAmount.set(cash);
-        this.cashMixedElectronicAmount.set(electronic);
-        this.cashReceivedAmount.set(cash);
+        this.syncMixedSplitWithOffReceipt();
       } else if (this.cashMixedCashAmount() === 0 && this.cashEffectiveTotal() > 0) {
         // Valore di default Misto senza fuori scontrino: metà contanti / metà elettronico
         const half = Number((this.cashEffectiveTotal() / 2).toFixed(2));
@@ -15744,21 +16122,48 @@ ${paymentXml}
     }
   }
 
+  /**
+   * Ricalcola la suddivisione del pagamento misto rispettando l'obbligo:
+   * se ci sono voci fuori scontrino, la quota CONTANTI deve coincidere
+   * esattamente con il loro importo e la parte elettronica copre il resto.
+   */
+  private syncMixedSplitWithOffReceipt(): void {
+    if (this.cashPaymentMethod() !== 'misto' || !this.cashHasOffReceiptItems()) {
+      return;
+    }
+
+    const cash = Math.min(this.cashHiddenReceiptTotal(), this.cashEffectiveTotal());
+    this.cashMixedCashAmount.set(this.roundCurrency(cash));
+    this.cashMixedElectronicAmount.set(Math.max(this.roundCurrency(this.cashEffectiveTotal() - cash), 0));
+    this.cashReceivedAmount.set(this.roundCurrency(cash));
+  }
+
   protected applyQuickReceivedAmount(amount: number): void {
     this.cashReceivedAmount.set(amount);
-    // Nel pagamento MISTO quando applichiamo un importo rapido ("Esatto",
-    // €50, €100, €200) garantiamo SEMPRE che la quota contanti copra
-    // il totale delle voci fuori scontrino, per rispettare l'obbligo.
-    if (this.cashPaymentMethod() === 'misto' && this.cashEffectiveTotal() > 0) {
-      const minCash = this.cashHasOffReceiptItems() ? this.cashHiddenReceiptTotal() : 0;
-      const desiredCash = Math.max(minCash, Math.min(amount, this.cashEffectiveTotal()));
-      const electronic = Math.max(Number((this.cashEffectiveTotal() - desiredCash).toFixed(2)), 0);
-      this.cashMixedCashAmount.set(desiredCash);
-      this.cashMixedElectronicAmount.set(electronic);
+    // Nel pagamento MISTO con voci fuori scontrino la suddivisione è obbligata:
+    // la ricalcoliamo per garantire quota contanti = importo fuori scontrino.
+    if (this.cashPaymentMethod() === 'misto') {
+      if (this.cashHasOffReceiptItems()) {
+        this.syncMixedSplitWithOffReceipt();
+        return;
+      }
+      if (this.cashEffectiveTotal() > 0) {
+        const desiredCash = Math.min(amount, this.cashEffectiveTotal());
+        const electronic = Math.max(Number((this.cashEffectiveTotal() - desiredCash).toFixed(2)), 0);
+        this.cashMixedCashAmount.set(desiredCash);
+        this.cashMixedElectronicAmount.set(electronic);
+      }
     }
   }
 
   protected updateCashMixedCashAmount(event: Event): void {
+    // Con voci fuori scontrino la quota contanti è bloccata: ignoriamo
+    // eventuali modifiche e rimettiamo il valore obbligatorio.
+    if (this.cashMixedCashIsLocked()) {
+      this.syncMixedSplitWithOffReceipt();
+      return;
+    }
+
     const target = event.target as HTMLInputElement | null;
     const value = Math.max(0, Number(target?.value ?? 0));
     this.cashMixedCashAmount.set(value);
@@ -15769,9 +16174,21 @@ ${paymentXml}
   }
 
   protected updateCashMixedElectronicAmount(event: Event): void {
+    // Con voci fuori scontrino la suddivisione è bloccata: la quota contanti è
+    // obbligata e quella elettronica è solo di lettura, quindi non la modifichiamo.
+    if (this.cashMixedCashIsLocked()) {
+      return;
+    }
+
     const target = event.target as HTMLInputElement | null;
     const value = Math.max(0, Number(target?.value ?? 0));
     this.cashMixedElectronicAmount.set(value);
+    // Riequilibrio automatico: la quota contanti copre la differenza, così le
+    // due quote sommano sempre il totale e non compare una "differenza residua"
+    // ogni volta che l'operatore tocca uno dei due campi.
+    const cash = Math.max(Number((this.cashEffectiveTotal() - value).toFixed(2)), 0);
+    this.cashMixedCashAmount.set(cash);
+    this.cashReceivedAmount.set(cash);
   }
 
   protected setCashMixedElectronicMethod(method: 'bancomat' | 'carta' | 'bonifico'): void {
@@ -15783,6 +16200,13 @@ ${paymentXml}
   }
 
   protected syncCashMixedAmounts(): void {
+    // Con voci fuori scontrino la ripartizione non è libera: la quota contanti
+    // deve coincidere con l'importo fuori scontrino.
+    if (this.cashHasOffReceiptItems()) {
+      this.syncMixedSplitWithOffReceipt();
+      return;
+    }
+
     const cashAmount = Math.max(
       0,
       Number((this.cashEffectiveTotal() - this.cashMixedElectronicAmount()).toFixed(2)),
@@ -16233,7 +16657,6 @@ ${paymentXml}
     for (const op of ops) {
       // Raggruppa per (employee, tipo) → intervalli consecutivi
       type K = { kind: 'ferie' | 'permesso' | 'malattia'; start: string; end: string; minutes: number };
-      const gruppi: K[] = [];
       let corrente: K | null = null;
       for (let d = 0; d < 31; d++) {
         const info = dates[d];
@@ -16889,7 +17312,11 @@ ${paymentXml}
     try {
       const response = await fetch('/api/send-email', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        // Token condiviso opzionale per il server LAN (assente se non configurato).
+        headers: {
+          'Content-Type': 'application/json',
+          ...(lanSyncToken ? { 'x-audiomax-token': lanSyncToken } : {}),
+        },
         body: JSON.stringify({
           smtp: {
             host: email.smtpHost,
@@ -17243,7 +17670,7 @@ ${paymentXml}
     return Object.values(pattern).filter((value) => typeof value === 'string' && value.trim().length > 0).length;
   }
 
-  protected employeeShiftDraft(day: EmployeeShiftDayKey, patternIndex: number = 0): EmployeeShiftDraft {
+  protected employeeShiftDraft(day: EmployeeShiftDayKey): EmployeeShiftDraft {
     return this.employeeShiftDrafts()[day];
   }
 
@@ -17992,6 +18419,26 @@ ${paymentXml}
     this.cashHistoryModalOpen.set(false);
   }
 
+  /** Apre il riepilogo righe a tutto schermo. */
+  protected openCashSummaryExpanded(): void {
+    this.cashSummaryExpanded.set(true);
+  }
+
+  /** Chiude il riepilogo righe a tutto schermo. */
+  protected closeCashSummaryExpanded(): void {
+    this.cashSummaryExpanded.set(false);
+  }
+
+  /** Apre la schermata di pagamento dedicata (dal riepilogo della colonna destra). */
+  protected openCashPaymentScreen(): void {
+    this.cashPaymentScreenOpen.set(true);
+  }
+
+  /** Chiude la schermata di pagamento e torna al riepilogo. */
+  protected closeCashPaymentScreen(): void {
+    this.cashPaymentScreenOpen.set(false);
+  }
+
   protected cancelCashDraft(): void {
     if (!this.currentCashSessionHasContent()) {
       this.resetCashCurrentSession();
@@ -18087,15 +18534,33 @@ ${paymentXml}
     this.cashCustomerPhone.set(client.phone);
     this.cashCustomerCity.set(client.city);
     this.cashCustomerEmail.set(client.email);
+
+    // Se il cliente ha insoluti aperti li facciamo vedere subito con un popup:
+    // prima erano nascosti in fondo allo storico e passavano inosservati.
+    // Non si alza durante l'incasso di un insoluto (già in corso).
+    if (!this.cashIsSettlingPending() && this.clientHasPendingTransactions(client.id)) {
+      this.cashInsolutoPromptOpen.set(true);
+    }
   }
 
-  protected startNewCashSession(): void {
-    if (this.stashCurrentCashSession()) {
-      this.pushToast('Cliente corrente spostato in attesa. Cassa pronta per il prossimo.', 'success');
+  /** Apre il promemoria insoluti del cliente selezionato. */
+  protected openCashInsolutoPrompt(): void {
+    if (!this.cashSelectedClientPendingTransactions().length) {
       return;
     }
+    this.cashInsolutoPromptOpen.set(true);
+  }
 
-    this.resetCashCurrentSession();
+  /** Chiude il promemoria insoluti e lascia proseguire la vendita. */
+  protected closeCashInsolutoPrompt(): void {
+    this.cashInsolutoPromptOpen.set(false);
+  }
+
+  /** Carica in cassa l'insoluto scelto dal promemoria, pronto per l'incasso. */
+  protected settleCashInsoluto(transactionId: string): void {
+    this.loadPendingCashTransaction(transactionId);
+    this.cashInsolutoPromptOpen.set(false);
+    this.pushToast('Insoluto caricato in cassa: verifica e incassa.', 'success');
   }
 
   protected queueCurrentCashSession(): void {
@@ -18289,7 +18754,10 @@ ${paymentXml}
       return;
     }
 
-    const remoteConsentUrl = `/privacy-consent/${client.id}`;
+    // Nuovo token ad ogni rigenerazione, con scadenza: il link ha valore limitato.
+    const secret = this.generaPrivacySecret();
+    const expiresAt = this.privacyLinkExpiry();
+    const remoteConsentUrl = this.buildPrivacyConsentLink(client.id, secret);
     const timestamp = new Date().toISOString();
 
     this.data.updateClient({
@@ -18298,6 +18766,8 @@ ${paymentXml}
         ...client.privacyProfile,
         remoteConsentStatus: 'inviato',
         remoteConsentUrl,
+        remoteConsentSecret: secret,
+        remoteConsentExpiresAt: expiresAt,
         audit: [
           {
             id: `privacy-audit-${crypto.randomUUID()}`,
@@ -18493,11 +18963,15 @@ ${paymentXml}
     let updatedClient = createdClient;
 
     if (createdClient.privacyProfile.remoteConsentUrl?.startsWith('/privacy-consent/temp-')) {
+      const secret = createdClient.privacyProfile.remoteConsentSecret ?? this.generaPrivacySecret();
       updatedClient = {
         ...createdClient,
         privacyProfile: {
           ...createdClient.privacyProfile,
-          remoteConsentUrl: `/privacy-consent/${createdClient.id}`,
+          remoteConsentSecret: secret,
+          remoteConsentExpiresAt:
+            createdClient.privacyProfile.remoteConsentExpiresAt ?? this.privacyLinkExpiry(),
+          remoteConsentUrl: this.buildPrivacyConsentLink(createdClient.id, secret),
         },
       };
       this.data.updateClient(updatedClient);
@@ -20063,10 +20537,6 @@ ${paymentXml}
     if (payload.paymentMethod === 'sul_posto') {
       // Registra in cassa
       const total = payload.amount;
-      // Aliquota coerente con il regime fiscale aziendale (0 se esente, es. forfettario).
-      const vatRate = this.data.defaultSalesVatRate();
-      const net = total / (1 + vatRate / 100);
-      const tax = total - net;
 
       this.data.completeCashTransaction({
         clientId: client?.id || null,
@@ -21643,6 +22113,10 @@ ${paymentXml}
     this.cashCustomerMode.set('walk-in');
     this.cashSalesMode.set('tutti');
     this.cashCurrentOperator.set('');
+    // Sessione azzerata: non ha senso restare nella schermata di pagamento.
+    this.cashPaymentScreenOpen.set(false);
+    // Né mostrare il promemoria insoluti di un cliente che non è più selezionato.
+    this.cashInsolutoPromptOpen.set(false);
   }
 
   private resetClientForm(): void {
@@ -22966,6 +23440,28 @@ ${paymentXml}
   protected readonly isOutOfStock = (item: InventoryItemRecord): boolean =>
     item.status === 'esaurito';
 
+  /** Durata di validità del link pubblico dei consensi (giorni). */
+  private readonly PRIVACY_LINK_TTL_DAYS = 30;
+
+  /** Genera un token segreto lungo per il link pubblico dei consensi. */
+  private generaPrivacySecret(): string {
+    const casuale =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? () => crypto.randomUUID().replace(/-/g, '')
+        : () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+    return `${casuale()}${casuale()}`;
+  }
+
+  /** Scadenza (ISO) del link pubblico dei consensi. */
+  private privacyLinkExpiry(): string {
+    return new Date(Date.now() + this.PRIVACY_LINK_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  }
+
+  /** Costruisce il link pubblico dei consensi protetto da token segreto. */
+  private buildPrivacyConsentLink(clientId: string, secret: string): string {
+    return `/privacy-consent/${clientId}/${secret}`;
+  }
+
   private buildCashPrivacyProfile(options: {
     channel?: 'cassa' | 'crm';
     operator?: string;
@@ -22981,7 +23477,11 @@ ${paymentXml}
     const channel = options.channel ?? 'cassa';
     const operator = options.operator ?? this.cashCurrentOperator();
     const shouldPrepareRemoteConsent = options.dispatchChannel !== 'firma';
+    // Segnaposto: il link definitivo (con id reale + token) viene costruito
+    // appena il contatto riceve il suo id.
     const generatedUrl = `/privacy-consent/temp-${crypto.randomUUID()}`;
+    const secret = shouldPrepareRemoteConsent ? this.generaPrivacySecret() : null;
+    const expiresAt = shouldPrepareRemoteConsent ? this.privacyLinkExpiry() : null;
 
     const profile = options.existingProfile
       ? { ...options.existingProfile }
@@ -22995,6 +23495,8 @@ ${paymentXml}
         fidelityProfiling: options.fidelityProfiling,
         remoteConsentStatus: shouldPrepareRemoteConsent ? 'da-inviare' : 'non-inviato',
         remoteConsentUrl: shouldPrepareRemoteConsent ? generatedUrl : null,
+        remoteConsentSecret: secret,
+        remoteConsentExpiresAt: expiresAt,
       });
 
     if (options.existingProfile) {
@@ -23018,6 +23520,13 @@ ${paymentXml}
       profile.remoteConsentStatus = shouldPrepareRemoteConsent ? 'da-inviare' : 'non-inviato';
       profile.remoteConsentUrl = shouldPrepareRemoteConsent
         ? profile.remoteConsentUrl ?? generatedUrl
+        : null;
+      // Rigenera token e scadenza se mancanti (dati creati prima della protezione).
+      profile.remoteConsentSecret = shouldPrepareRemoteConsent
+        ? profile.remoteConsentSecret ?? secret
+        : null;
+      profile.remoteConsentExpiresAt = shouldPrepareRemoteConsent
+        ? profile.remoteConsentExpiresAt ?? expiresAt
         : null;
     }
 
@@ -23049,18 +23558,23 @@ ${paymentXml}
   }
 
   // I vecchi draft privacy usavano un id temporaneo; prima di copiare/inviare il
-  // link lo riportiamo sempre all'id reale del contatto.
+  // link lo riportiamo sempre all'id reale del contatto, con token e scadenza.
   private ensureCanonicalPrivacyLink(client: ClientRecord): ClientRecord {
     const currentLink = client.privacyProfile.remoteConsentUrl;
     if (!currentLink?.startsWith('/privacy-consent/temp-')) {
       return client;
     }
 
+    // Token rigenerato se assente (contatti creati prima della protezione).
+    const secret = client.privacyProfile.remoteConsentSecret ?? this.generaPrivacySecret();
     const updatedClient: ClientRecord = {
       ...client,
       privacyProfile: {
         ...client.privacyProfile,
-        remoteConsentUrl: `/privacy-consent/${client.id}`,
+        remoteConsentSecret: secret,
+        remoteConsentExpiresAt:
+          client.privacyProfile.remoteConsentExpiresAt ?? this.privacyLinkExpiry(),
+        remoteConsentUrl: this.buildPrivacyConsentLink(client.id, secret),
       },
     };
     this.data.updateClient(updatedClient);

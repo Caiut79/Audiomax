@@ -30,6 +30,14 @@ export class PrivacyConsentPageComponent {
   private readonly destroyRef = inject(DestroyRef);
 
   protected readonly clientId = signal(this.route.snapshot.paramMap.get('clientId') ?? '');
+  /**
+   * Token segreto del link pubblico dei consensi (capability URL).
+   * Il link è `/privacy-consent/<clientId>/<secret>`: per i link già inviati
+   * prima di questa protezione il parametro è assente e resta vuoto.
+   */
+  protected readonly linkSecret = signal(this.route.snapshot.paramMap.get('secret') ?? '');
+  /** True quando il link non è più valido (token errato oppure scaduto). */
+  protected readonly linkNonValido = signal(false);
   /** Contatto letto da Supabase quando il link è aperto fuori dal gestionale. */
   private readonly remoteClient = signal<ClientRecord | null>(null);
   protected readonly caricamentoContatto = signal(false);
@@ -150,7 +158,7 @@ export class PrivacyConsentPageComponent {
     ),
   );
   protected readonly puoConfermare = computed(
-    () => this.informativaAccettata() && this.firmaPresente() && !this.elaborazione(),
+    () => this.informativaAccettata() && this.firmaPresente() && !this.elaborazione() && !this.linkNonValido(),
   );
 
   private contestoCanvas: CanvasRenderingContext2D | null = null;
@@ -163,6 +171,25 @@ export class PrivacyConsentPageComponent {
       if (!client) {
         return;
       }
+
+      // 🛡️ Capability URL: senza il token segreto corretto (o se il link è
+      // scaduto) non mostriamo il modulo né accettiamo firme. La verifica
+      // protegge i contatti anche quando l'id cliente viene indovinato.
+      const secretAtteso = client.privacyProfile.remoteConsentSecret ?? null;
+      if (secretAtteso && this.linkSecret() !== secretAtteso) {
+        this.linkNonValido.set(true);
+        this.faseConclusa.set(true);
+        this.messaggio.set('Questo link per i consensi non è più valido. Chiedi ad Audiomax di inviarti un nuovo link.');
+        return;
+      }
+      const scadenza = client.privacyProfile.remoteConsentExpiresAt ?? null;
+      if (scadenza && new Date(scadenza).getTime() < Date.now()) {
+        this.linkNonValido.set(true);
+        this.faseConclusa.set(true);
+        this.messaggio.set('Questo link per i consensi è scaduto. Chiedi ad Audiomax di inviarti un nuovo link.');
+        return;
+      }
+
       if (!this.normalizzaEmail(client.email)) {
         this.emailMarketing.set(false);
       }
@@ -183,11 +210,15 @@ export class PrivacyConsentPageComponent {
 
     this.route.paramMap
       .pipe(
-        map((params: ParamMap) => params.get('clientId') ?? ''),
+        map((params: ParamMap) => ({
+          clientId: params.get('clientId') ?? '',
+          secret: params.get('secret') ?? '',
+        })),
         takeUntilDestroyed(this.destroyRef),
       )
-      .subscribe((clientId: string) => {
+      .subscribe(({ clientId, secret }) => {
         this.clientId.set(clientId);
+        this.linkSecret.set(secret);
       });
 
     // Il link viene aperto dal cliente, spesso su un dispositivo diverso da
@@ -396,6 +427,10 @@ export class PrivacyConsentPageComponent {
   protected async confermaConsensi(): Promise<void> {
     const client = this.client();
     if (!client) {
+      return;
+    }
+    // 🛡️ Link non valido (token errato o scaduto): nessuna firma accettata.
+    if (this.linkNonValido()) {
       return;
     }
     if (!this.informativaAccettata()) {

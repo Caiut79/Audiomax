@@ -25,7 +25,11 @@ describe('App', () => {
     await fixture.whenStable();
     const compiled = fixture.nativeElement as HTMLElement;
     expect(compiled.querySelector('.brand-name')?.textContent).toContain('Audiomax');
-    expect(compiled.querySelectorAll('.nav-section .nav-item').length).toBe(crmSections.length + 1);
+    // Un item per ogni sezione effettivamente visibile + il link "dashboard" fisso in testa.
+    const visibleSections = (
+      fixture.componentInstance as any
+    ).visibleNavGroups().flatMap((group: { sections: { id: string }[] }) => group.sections);
+    expect(compiled.querySelectorAll('.nav-section .nav-item').length).toBe(visibleSections.length + 1);
   });
 
   it('organizza tutte le sezioni una sola volta per flusso operativo', () => {
@@ -35,8 +39,14 @@ describe('App', () => {
     }[];
     const ids = groups.flatMap((group) => group.sections.map((section) => section.id));
 
-    expect(new Set(ids).size).toBe(crmSections.length);
-    expect(ids.length).toBe(crmSections.length);
+    // Il portale dipendenti è volutamente fuori dalla navigazione del gestionale
+    // (si raggiunge solo dal link pubblico /portale-dipendenti).
+    const expectedIds = crmSections
+      .filter((section) => section.id !== 'employee-portal')
+      .map((section) => section.id);
+
+    expect(new Set(ids).size).toBe(expectedIds.length);
+    expect(ids.length).toBe(expectedIds.length);
     expect(groups.find((group) => group.key === 'logistics')?.sections.map((section) => section.id))
       .toEqual(['magazzino', 'ddt']);
     expect(groups.find((group) => group.key === 'management')?.sections.map((section) => section.id))

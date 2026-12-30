@@ -1,5 +1,83 @@
 @let currentSection = section();
 
+<!-- Righe del carrello definite una sola volta e riutilizzate sia nel riepilogo in
+     colonna sia nel riepilogo espanso a tutto schermo (evita duplicazioni di markup).
+     Restano al livello radice perché accessibili sia nell'header sia nel corpo cassa. -->
+<ng-template #cashCartLinesTpl>
+  <div class="pos-cart-lines">
+    @if (cashCart().length) {
+    @for (line of cashCart(); track line.id) {
+    <div class="pos-cart-line" [class.receipt-hidden]="line.excludeFromReceipt">
+      <div class="pos-cart-line-info">
+        <span class="pos-line-tag">@if (line.excludeFromReceipt) { Non stampato } @else { Scontrino } </span>
+        <strong>{{ line.name }}</strong>
+        <span class="pos-line-operator">{{ line.operatorName }} · {{ line.quantity }} {{
+          cashQuantityLabel(line)
+          }}</span>
+      </div>
+      <div class="pos-cart-line-controls">
+        <button type="button" class="receipt-toggle" [class.active]="line.excludeFromReceipt"
+          [attr.aria-pressed]="line.excludeFromReceipt"
+          aria-label="Alterna esclusione dallo scontrino per questa riga" [disabled]="cashIsSettlingPending()"
+          (click)="toggleCashLineReceipt(line.id)">
+          @if (line.excludeFromReceipt) {
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+            <path d="M10.73 5.08A10.4 10.4 0 0 1 12 5c7 0 10 7 10 7a13.2 13.2 0 0 1-1.67 2.68" />
+            <path d="M6.61 6.61A13.5 13.5 0 0 0 2 12s3 7 10 7a9.7 9.7 0 0 0 5.39-1.61" />
+            <path d="m2 2 20 20" />
+          </svg>
+          } @else {
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1z" />
+            <path d="M8 7h8" />
+            <path d="M8 11h8" />
+            <path d="M8 15h5" />
+          </svg>
+          }
+        </button>
+        <button type="button" class="btn-qty" [disabled]="cashIsSettlingPending()"
+          (click)="decreaseCashLine(line.id)">−</button>
+        <span class="qty-display">{{ line.quantity }}</span>
+        <button type="button" class="btn-qty" [disabled]="cashIsSettlingPending()"
+          (click)="increaseCashLine(line.id)">+</button>
+        <select class="operator-select" [attr.aria-label]="'Operatore riga ' + line.name"
+          [disabled]="cashIsSettlingPending()" [value]="line.operatorName"
+          (change)="assignOperatorToCashLine(line.id, $any($event.target).value)">
+          @for (operator of cashOperators(); track operator) {
+          <option [value]="operator">{{ operator }}</option>
+          }
+        </select>
+        <button type="button" class="btn-sm btn-danger-sm" [disabled]="cashIsSettlingPending()"
+          (click)="removeCashLine(line.id)">✕</button>
+      </div>
+      <div class="pos-cart-line-pricing">
+        <div class="input-group discount-input">
+          <span class="input-prefix">%</span>
+          <input type="number" class="input-field" min="0" max="100" step="1"
+            [attr.aria-label]="'Sconto percentuale riga ' + line.name" [value]="line.discountPercentage || 0"
+            (change)="updateCashLineDiscount(line.id, $event)" [disabled]="cashIsSettlingPending()">
+        </div>
+        <div class="input-group price-input">
+          <span class="input-prefix">€</span>
+          <input type="number" class="input-field" min="0" step="0.01"
+            [attr.aria-label]="'Prezzo unitario riga ' + line.name" [value]="line.unitPrice"
+            (change)="updateCashLineUnitPrice(line.id, $event)" [disabled]="cashIsSettlingPending()">
+        </div>
+        <strong class="line-total">€ {{ line.total.toLocaleString('it-IT') }}</strong>
+      </div>
+    </div>
+    }
+    } @else {
+    <div class="empty-state small pos-cart-empty">
+      <p>Il carrello è vuoto. Scegli un servizio o un articolo dal catalogo a sinistra.</p>
+    </div>
+    }
+  </div>
+</ng-template>
+
 <section class="section-page" [class.pos-mode]="currentSection.id === 'cassa'"
   [class.agenda-mode]="currentSection.id === 'agenda'" [class.portal-mode]="currentSection.id === 'employee-portal'">
 
@@ -8,94 +86,60 @@
     <div class="pos-topbar-grid">
       <section class="pos-topbar-card pos-topbar-card-hero" aria-label="Stato operativo della cassa">
         <div class="pos-topbar-left">
-          <span class="pos-topbar-icon">🧾</span>
+          <span class="pos-topbar-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1z" />
+              <path d="M8 7h8" />
+              <path d="M8 11h8" />
+              <path d="M8 15h5" />
+            </svg>
+          </span>
           <div class="pos-topbar-copy">
             <span class="pos-topbar-title">Cassa POS Audiomax</span>
             <span class="pos-topbar-sub">Banco vendita desktop per servizi tecnici, rivendita e chiusura rapida.</span>
-            <div class="pos-topbar-flow">
-              <span class="pos-flow-step" [class.active]="cashHasSelectedClientStep()">
-                1 Cliente
-              </span>
-              <span class="pos-flow-step" [class.active]="cashHasSelectedOperator()">
-                2 Operatore
-              </span>
-              <span class="pos-flow-step" [class.active]="cashCart().length > 0">
-                3 Carrello
-              </span>
-              <span class="pos-flow-step" [class.active]="cashCanFinalizePaidSale() || cashCanMarkAsInsoluto()">
-                4 Incasso
-              </span>
+            <div class="pos-flow-stepper">
+              <div class="pos-flow-steps">
+                <span class="pos-flow-step" [class.done]="cashCurrentFlowStep() > 1"
+                  [class.active]="cashCurrentFlowStep() === 1">
+                  1 Cliente
+                </span>
+                <span class="pos-flow-step" [class.done]="cashCurrentFlowStep() > 2"
+                  [class.active]="cashCurrentFlowStep() === 2">
+                  2 Operatore
+                </span>
+                <span class="pos-flow-step" [class.done]="cashCurrentFlowStep() > 3"
+                  [class.active]="cashCurrentFlowStep() === 3">
+                  3 Carrello
+                </span>
+                <span class="pos-flow-step" [class.done]="cashCurrentFlowStep() > 4"
+                  [class.active]="cashCurrentFlowStep() === 4">
+                  4 Incasso
+                </span>
+              </div>
+              <div class="pos-flow-now">
+                <span>{{ cashFlowHint() }}</span>
+              </div>
             </div>
           </div>
-        </div>
-        @if (epCassaPendingServices().length > 0) {
-        <div class="ep-cash-feed ep-cash-feed-inline">
-          <div class="ep-cash-feed-head ep-cash-feed-head-inline">
-            <span class="ep-cash-feed-title">💶 Servizi da incassare</span>
-            <span class="badge badge-info">{{ epCassaPendingServices().length }} in attesa</span>
-          </div>
-          <ul class="ep-cash-feed-list ep-cash-feed-list-inline">
-            @for (svc of epCassaPendingServices(); track svc.id) {
-            <li class="ep-cash-feed-item ep-cash-feed-item-inline">
-              <div class="ep-cash-feed-meta ep-cash-feed-meta-inline">
-                <span class="ep-cash-feed-client">👤 {{ epPendingServiceClientLabel(svc) }}</span>
-                <span class="ep-cash-feed-inline-meta">{{ epServiceTypeLabel(svc.type) }} · {{
-                  epFormatDate(svc.serviceDate) }} · 👷 {{ svc.createdByOperatorName || 'Operatore' }}</span>
-                @if (svc.description) {
-                <p class="ep-cash-feed-desc">{{ svc.description }}</p>
-                }
-              </div>
-              <div class="ep-cash-feed-cta ep-cash-feed-cta-inline">
-                <span class="ep-amount">€ {{ (svc.priceUnit * svc.quantity).toFixed(2).replace('.',',') }}</span>
-                <div class="ep-cash-feed-actions">
-                  <button type="button" class="btn-primary-sm" (click)="epPendingServiceToCart(svc)">
-                    Carica
-                  </button>
-                  <button type="button" class="btn-sm btn-danger-sm" (click)="epRemovePendingService(svc)">
-                    X
-                  </button>
-                </div>
-              </div>
-            </li>
-            }
-          </ul>
-        </div>
-        }
-      </section>
-
-      <section class="pos-topbar-card pos-topbar-card-operator" aria-label="Area operatore">
-        <div class="pos-topbar-card-head">
-          <span class="pos-panel-kicker pos-panel-kicker--slate">👷 Area operatore</span>
-          <strong>{{ cashCurrentOperator() || 'Seleziona operatore' }}</strong>
-        </div>
-        <div class="pos-operator-chips pos-operator-chips-pos">
-          @for (operator of cashOperators(); track operator) {
-          <button type="button" class="pos-toggle-btn pos-toggle-btn-operator"
-            [class.active]="cashCurrentOperator() === operator" [attr.aria-pressed]="cashCurrentOperator() === operator"
-            (click)="setCashCurrentOperator(operator)">
-            {{ operator }}
-          </button>
-          } @empty {
-          <span class="text-muted">Nessun operatore attivo disponibile.</span>
-          }
         </div>
       </section>
 
       <section class="pos-topbar-card pos-topbar-card-status" aria-label="Stato cassa">
         <div class="pos-topbar-card-head">
-          <span class="pos-panel-kicker pos-panel-kicker--blue">💼 Stato cassa</span>
+          <span class="pos-panel-kicker pos-panel-kicker--blue">Stato cassa</span>
         </div>
         <div class="pos-topbar-kpis pos-topbar-kpis-pos">
           <div class="pos-topbar-kpi">
-            <span>Righe</span>
+            <span>Voci</span>
             <strong>{{ cashCart().length }}</strong>
           </div>
           <div class="pos-topbar-kpi">
-            <span>Voci</span>
+            <span>Pezzi</span>
             <strong>{{ cashItemCount() }}</strong>
           </div>
           <div class="pos-topbar-kpi">
-            <span>Attese</span>
+            <span>In attesa</span>
             <strong>{{ cashQueuedSessions().length }}</strong>
           </div>
           <div class="pos-topbar-kpi pos-topbar-kpi-main">
@@ -114,10 +158,38 @@
       <section class="pos-topbar-card pos-topbar-card-customer" aria-label="Area cliente">
         <div class="pos-topbar-customer-inline">
           <div class="pos-topbar-customer-copy">
-            <span class="pos-panel-kicker pos-panel-kicker--blue">👤 Area cliente</span>
+            <span class="pos-panel-kicker pos-panel-kicker--blue">Area cliente</span>
             <strong>{{ cashActiveCustomerLabel() }}</strong>
             <span>{{ cashActiveCustomerMeta() }}</span>
           </div>
+        </div>
+
+        <div class="pos-customer-toolbar pos-customer-toolbar-inline">
+          <button type="button" class="pos-toggle-btn pos-toggle-btn-customer"
+            title="Vendita rapida: non registra né collega un cliente"
+            [class.active]="cashCustomerMode() === 'walk-in' && !selectedCashClientId()"
+            [attr.aria-pressed]="cashCustomerMode() === 'walk-in' && !selectedCashClientId()"
+            (click)="setCashCustomerMode('walk-in')">
+            Cliente di passaggio
+          </button>
+          @if (selectedCashClient()) {
+          <button type="button" class="btn-ghost btn-sm-fit pos-toolbar-btn" (click)="openCashHistoryModal()">
+            Storico cliente
+          </button>
+          }
+          <button type="button" class="btn-ghost btn-sm-fit pos-toolbar-btn" [disabled]="!cashCanQueueCurrentSession()"
+            (click)="queueCurrentCashSession()">
+            Metti in attesa
+          </button>
+          <button type="button" class="btn-ghost btn-sm-fit pos-toolbar-btn" (click)="openCashClientModal()">
+            Nuovo cliente
+          </button>
+          @if (cashQueuedSessions().length) {
+          <button type="button" class="btn-primary btn-sm-fit pos-waiting-btn" (click)="openCashWaitingModal()">
+            <span>Clienti in attesa</span>
+            <span class="pos-waiting-count">{{ cashQueuedSessions().length }}</span>
+          </button>
+          }
         </div>
 
         <div class="pos-topbar-search-shell">
@@ -155,34 +227,22 @@
           </div>
           }
         </div>
+      </section>
 
-        <div class="pos-customer-toolbar pos-customer-toolbar-inline">
-          <button type="button" class="pos-toggle-btn pos-toggle-btn-customer"
-            [class.active]="cashCustomerMode() === 'walk-in' && !selectedCashClientId()"
-            [attr.aria-pressed]="cashCustomerMode() === 'walk-in' && !selectedCashClientId()"
-            (click)="setCashCustomerMode('walk-in')">
-            Cliente di passaggio
+      <section class="pos-topbar-card pos-topbar-card-operator" aria-label="Area operatore">
+        <div class="pos-topbar-card-head">
+          <span class="pos-panel-kicker pos-panel-kicker--slate">Area operatore</span>
+          <strong>{{ cashCurrentOperator() || 'Seleziona operatore' }}</strong>
+        </div>
+        <div class="pos-operator-chips pos-operator-chips-pos">
+          @for (operator of cashOperators(); track operator) {
+          <button type="button" class="pos-toggle-btn pos-toggle-btn-operator"
+            [class.active]="cashCurrentOperator() === operator" [attr.aria-pressed]="cashCurrentOperator() === operator"
+            (click)="setCashCurrentOperator(operator)">
+            {{ operator }}
           </button>
-          @if (selectedCashClient()) {
-          <button type="button" class="btn-ghost btn-sm-fit pos-toolbar-btn" (click)="openCashHistoryModal()">
-            Storico cliente
-          </button>
-          }
-          <button type="button" class="btn-ghost btn-sm-fit pos-toolbar-btn" [disabled]="!cashCanQueueCurrentSession()"
-            (click)="queueCurrentCashSession()">
-            Metti in attesa
-          </button>
-          <button type="button" class="btn-ghost btn-sm-fit pos-toolbar-btn" (click)="startNewCashSession()">
-            Nuovo ingresso
-          </button>
-          <button type="button" class="btn-ghost btn-sm-fit pos-toolbar-btn" (click)="openCashClientModal()">
-            Nuovo cliente
-          </button>
-          @if (cashQueuedSessions().length) {
-          <button type="button" class="btn-primary btn-sm-fit pos-waiting-btn" (click)="openCashWaitingModal()">
-            <span>Clienti in attesa</span>
-            <span class="pos-waiting-count">{{ cashQueuedSessions().length }}</span>
-          </button>
+          } @empty {
+          <span class="text-muted">Nessun operatore attivo disponibile.</span>
           }
         </div>
       </section>
@@ -1606,6 +1666,10 @@
             <h3>Riepilogo Economico</h3>
             <div class="quote-summary-row"><span>Imponibile</span><strong>€ {{
                 quoteDraftSubtotal().toLocaleString('it-IT', { maximumFractionDigits: 2 }) }}</strong></div>
+            @if (quoteDraftDiscount() > 0) {
+            <div class="quote-summary-row"><span>Sconto</span><strong>- € {{
+                quoteDraftDiscount().toLocaleString('it-IT', { maximumFractionDigits: 2 }) }}</strong></div>
+            }
             <div class="quote-summary-row"><span>IVA</span><strong>€ {{ quoteDraftVatTotal().toLocaleString('it-IT', {
                 maximumFractionDigits: 2 }) }}</strong></div>
             <div class="quote-summary-row total"><span>Totale</span><strong>€ {{
@@ -1658,13 +1722,14 @@
         </label>
 
         <div class="form-grid two">
-          <div class="form-field">
+          <!-- Label implicito: il campo valuta era l'unico non associato (WCAG 1.3.1 / 4.1.2) -->
+          <label class="form-field">
             <span class="label-text">Importo da saldare / Rateizzare</span>
             <div class="currency-input-wrap">
               <span class="currency-symbol">€</span>
               <input type="number" formControlName="amount" min="0" step="0.01">
             </div>
-          </div>
+          </label>
           <label>
             <span>Operatore (Tecnico / Esterno)</span>
             <input type="text" formControlName="operatorName">
@@ -2933,7 +2998,7 @@
     <div class="pos-workbench">
       <div class="pos-main op-card pos-panel--sales">
         <div class="pos-panel-top">
-          <span class="pos-panel-kicker pos-panel-kicker--slate">📦 Banco vendita</span>
+          <span class="pos-panel-kicker pos-panel-kicker--slate">Banco vendita</span>
           <strong>
             @if (cashSalesMode() === 'tutti') { Catalogo completo }
             @else if (cashSalesMode() === 'rivendita') { Rivendita prodotti }
@@ -2946,7 +3011,7 @@
           <section class="pos-stage-card pos-stage-card-catalog">
             <div class="pos-stage-head">
               <div class="pos-stage-copy">
-                <span class="detail-subtitle">Settore B · Catalogo servizi e articoli</span>
+                <span class="detail-subtitle">Catalogo · servizi e articoli</span>
                 <h2 class="op-card-title">
                   @if (cashSalesMode() === 'tutti') { Banco completo }
                   @else if (cashSalesMode() === 'rivendita') { Catalogo rivendita }
@@ -3122,121 +3187,6 @@
               }
             </div>
           </section>
-
-          <section class="pos-stage-card pos-stage-card-cart">
-            <div class="pos-cart-header">
-              <div class="pos-stage-copy">
-                <span class="detail-subtitle">Settore C · Carrello / voci in lavorazione</span>
-                <h2 class="op-card-title">Carrello operativo</h2>
-              </div>
-              <div class="pos-cart-summary">
-                <span>{{ cashCart().length }} righe</span>
-                <strong>€ {{ cashSubtotal().toLocaleString('it-IT') }}</strong>
-              </div>
-              <div class="pos-cart-state" [class.ready]="cashCanFinalizePaidSale()"
-                [class.warning]="!cashCanFinalizePaidSale() && cashCanMarkAsInsoluto()">
-                @if (cashCanFinalizePaidSale()) {
-                Pronto da chiudere
-                } @else if (cashCanMarkAsInsoluto()) {
-                Puoi registrare insoluto
-                } @else {
-                Sessione in compilazione
-                }
-              </div>
-            </div>
-
-            @if (cashCart().length) {
-            <div class="pos-cart-table-head" aria-hidden="true">
-              <span>Voce</span>
-              <span>Azioni</span>
-              <span>Prezzi</span>
-            </div>
-            }
-
-            <div class="pos-cart-lines">
-              @if (cashCart().length) {
-              @for (line of cashCart(); track line.id) {
-              <div class="pos-cart-line" [class.receipt-hidden]="line.excludeFromReceipt">
-                <div class="pos-cart-line-info">
-                  <span class="pos-line-tag">@if (line.excludeFromReceipt) { Non stampato } @else { Scontrino } </span>
-                  <strong>{{ line.name }}</strong>
-                  <span class="pos-line-operator">{{ line.operatorName }} · {{ line.quantity }} {{
-                    cashQuantityLabel(line)
-                    }}</span>
-                </div>
-                <div class="pos-cart-line-controls">
-                  <button type="button" class="receipt-toggle" [class.active]="line.excludeFromReceipt"
-                    [attr.aria-pressed]="line.excludeFromReceipt"
-                    aria-label="Alterna esclusione dallo scontrino per questa riga" [disabled]="cashIsSettlingPending()"
-                    (click)="toggleCashLineReceipt(line.id)">
-                    @if (line.excludeFromReceipt) { 👁️‍🗨️ } @else { 🧾 }
-                  </button>
-                  <button type="button" class="btn-qty" [disabled]="cashIsSettlingPending()"
-                    (click)="decreaseCashLine(line.id)">−</button>
-                  <span class="qty-display">{{ line.quantity }}</span>
-                  <button type="button" class="btn-qty" [disabled]="cashIsSettlingPending()"
-                    (click)="increaseCashLine(line.id)">+</button>
-                  <select class="operator-select" [attr.aria-label]="'Operatore riga ' + line.name"
-                    [disabled]="cashIsSettlingPending()" [value]="line.operatorName"
-                    (change)="assignOperatorToCashLine(line.id, $any($event.target).value)">
-                    @for (operator of cashOperators(); track operator) {
-                    <option [value]="operator">{{ operator }}</option>
-                    }
-                  </select>
-                  <button type="button" class="btn-sm btn-danger-sm" [disabled]="cashIsSettlingPending()"
-                    (click)="removeCashLine(line.id)">✕</button>
-                </div>
-                <div class="pos-cart-line-pricing">
-                  <div class="input-group discount-input">
-                    <span class="input-prefix">%</span>
-                    <input type="number" class="input-field" min="0" max="100" step="1"
-                      [attr.aria-label]="'Sconto percentuale riga ' + line.name" [value]="line.discountPercentage || 0"
-                      (change)="updateCashLineDiscount(line.id, $event)" [disabled]="cashIsSettlingPending()">
-                  </div>
-                  <div class="input-group price-input">
-                    <span class="input-prefix">€</span>
-                    <input type="number" class="input-field" min="0" step="0.01"
-                      [attr.aria-label]="'Prezzo unitario riga ' + line.name" [value]="line.unitPrice"
-                      (change)="updateCashLineUnitPrice(line.id, $event)" [disabled]="cashIsSettlingPending()">
-                  </div>
-                  <strong class="line-total">€ {{ line.total.toLocaleString('it-IT') }}</strong>
-                </div>
-              </div>
-              }
-              } @else {
-              <div class="empty-state small">
-                <p>Inserisci servizi o articoli dalla griglia centrale.</p>
-              </div>
-              }
-            </div>
-
-            <div class="pos-subtotal-card">
-              <div>
-                <span>Subtotale</span>
-                <strong>€ {{ cashSubtotal().toLocaleString('it-IT') }}</strong>
-              </div>
-              @if (hasCashDiscount()) {
-              <div>
-                <span>Sconto</span>
-                <strong class="text-danger">− € {{ cashDiscountAmount().toLocaleString('it-IT') }}</strong>
-              </div>
-              }
-              <div>
-                <span>Totale</span>
-                <strong>€ {{ cashEffectiveTotal().toLocaleString('it-IT') }}</strong>
-              </div>
-              <div>
-                <span>Resto</span>
-                <strong>€ {{ cashChange().toLocaleString('it-IT') }}</strong>
-              </div>
-              @if (hasCashHiddenReceiptTotal()) {
-              <div>
-                <span>Fuori scontrino</span>
-                <strong>€ {{ cashHiddenReceiptTotal().toLocaleString('it-IT') }}</strong>
-              </div>
-              }
-            </div>
-          </section>
         </div>
       </div>
 
@@ -3244,9 +3194,9 @@
         [class.is-empty]="!cashHasSessionTotal()">
         <div class="pos-panel-top">
           <span class="pos-panel-kicker" [class.pos-panel-kicker--green]="cashIsPaymentSettled()"
-            [class.pos-panel-kicker--red]="!cashIsPaymentSettled()">
-            @if (cashIsPaymentSettled()) { 💚 Pagamento completato }
-            @else { 💸 Chiusura · Pagamento }
+            [class.pos-panel-kicker--blue]="!cashIsPaymentSettled()">
+            @if (cashIsPaymentSettled()) { Pagamento completato }
+            @else { Chiusura · Pagamento }
           </span>
           <strong>
             @if (cashIsPaymentSettled()) { Scontrino pronto per l'emissione }
@@ -3256,7 +3206,12 @@
 
         @if (cashIsPaymentSettled()) {
         <div class="receipt-valid-banner">
-          <span class="rv-check">✅</span>
+          <span class="rv-check" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3"
+              stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 6 9 17l-5-5" />
+            </svg>
+          </span>
           <div class="rv-copy">
             <strong>Scontrino valido</strong>
             <span>Importo coperto · Nessun insoluto · Totale € {{ cashEffectiveTotal().toLocaleString('it-IT')
@@ -3265,7 +3220,14 @@
         </div>
         } @else if (cashHasSessionTotal()) {
         <div class="receipt-pending-banner">
-          <span class="rv-check">⚠️</span>
+          <span class="rv-check" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4"
+              stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 8v4" />
+              <path d="M12 16h.01" />
+            </svg>
+          </span>
           <div class="rv-copy">
             <strong>Pagamento da completare</strong>
             <span>Inserisci importo ricevuto pari al dovuto per chiudere in pareggio</span>
@@ -3283,36 +3245,80 @@
               </div>
               <span>{{ cashActiveCustomerMeta() }}</span>
             </div>
+            <!-- Informazioni utili per riconoscere il cliente abituale:
+                 quanto spesso torna e quando è stato l'ultima volta. -->
+            @if (cashSelectedClientVisitStats(); as stats) {
+            <div class="pos-client-stats">
+              <div class="pos-client-stat">
+                <span>Ultima visita</span>
+                <strong>{{ stats.lastVisit ? epFormatDate(stats.lastVisit) : 'Prima visita' }}</strong>
+              </div>
+              <div class="pos-client-stat">
+                <span>Numero visite</span>
+                <strong>{{ stats.visits }}</strong>
+              </div>
+            </div>
+            }
+            <!-- Insoluti aperti ben in evidenza: prima erano relegati in fondo allo
+                 storico e passavano in secondo piano. -->
+            @if (cashSelectedClientPendingTransactions().length) {
+            <button type="button" class="pos-insoluto-alert" (click)="openCashInsolutoPrompt()">
+              <span class="pos-insoluto-alert-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4"
+                  stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 8v4" />
+                  <path d="M12 16h.01" />
+                </svg>
+              </span>
+              <span class="pos-insoluto-alert-copy">
+                <strong>
+                  {{ cashSelectedClientPendingTransactions().length }}
+                  {{ cashSelectedClientPendingTransactions().length === 1 ? 'insoluto aperto' : 'insoluti aperti' }}
+                  · € {{ cashSelectedClientPendingTotal().toLocaleString('it-IT') }}
+                </strong>
+                <span>Tocca per gestirli adesso</span>
+              </span>
+            </button>
+            }
             @if (selectedCashClient()) {
             <button type="button" class="btn-ghost btn-sm-fit pos-history-open-btn" (click)="openCashHistoryModal()">
               Apri storico completo
             </button>
             }
-            <div class="pos-insight-grid pos-insight-grid-compact">
-              <div class="pos-insight-card" [class.is-active]="cashSelectedClientHistory().quotes.length > 0">
-                <span>Preventivi</span>
-                <strong>{{ cashSelectedClientHistory().quotes.length }}</strong>
-                <small>Attivita commerciali</small>
-              </div>
-              <div class="pos-insight-card" [class.is-active]="cashSelectedClientPendingTransactions().length > 0">
-                <span>Insoluti</span>
-                <strong>{{ cashSelectedClientPendingTransactions().length }}</strong>
-                <small>Da chiudere</small>
-              </div>
-              <div class="pos-insight-card" [class.is-active]="cashSelectedClientHistory().transactions.length > 0">
-                <span>Vendite</span>
-                <strong>{{ cashSelectedClientHistory().transactions.length }}</strong>
-                <small>Storico cassa</small>
-              </div>
-              <div class="pos-insight-card" [class.is-active]="cashSelectedClientHistory().tickets.length > 0">
-                <span>Ticket</span>
-                <strong>{{ cashSelectedClientHistory().tickets.length }}</strong>
-                <small>Assistenza tecnica</small>
-              </div>
-            </div>
           </div>
         </div>
 
+        <!-- Riepilogo carrello: vive accanto al cliente, così appena scegli un
+             servizio lo vedi subito senza scorrere. Il pulsante ⤢ lo apre a
+             tutto schermo quando serve più spazio. -->
+        <div class="pos-block pos-receipt-summary">
+          <div class="pos-receipt-summary-head">
+            <span class="detail-subtitle">Riepilogo</span>
+            <button type="button" class="pos-receipt-expand" (click)="openCashSummaryExpanded()"
+              title="Espandi il riepilogo a tutto schermo" aria-label="Espandi il riepilogo a tutto schermo">
+              ⤢
+            </button>
+          </div>
+          <ng-container *ngTemplateOutlet="cashCartLinesTpl"></ng-container>
+          <div class="pos-receipt-summary-total">
+            <span>Totale corrente</span>
+            <strong>€ {{ cashSubtotal().toLocaleString('it-IT') }}</strong>
+          </div>
+        </div>
+
+        <!-- Chiusura: come nel gestionale di riferimento, il pagamento è una
+             schermata successiva, così la colonna resta pulita. -->
+        <div class="pos-receipt-cta">
+          <div class="pos-receipt-cta-total">
+            <span>Da incassare</span>
+            <strong>€ {{ cashEffectiveTotal().toLocaleString('it-IT') }}</strong>
+          </div>
+          <button type="button" class="btn-primary btn-lg pos-receipt-cta-btn"
+            [disabled]="!cashHasSessionContent()" (click)="openCashPaymentScreen()">
+            Procedi al pagamento →
+          </button>
+        </div>
 
         @if (cashHistoryModalOpen()) {
         <div class="ui-modal-overlay" [attr.aria-hidden]="false">
@@ -3539,7 +3545,28 @@
           </div>
         </div>
         }
+      </div>
+    </div>
+  </div>
 
+  <!-- Il pagamento è una schermata dedicata a tutto schermo. Vive FUORI da
+       .pos-shell perché i contenitori con overflow ritagliavano l'overlay,
+       facendo "sormontare" i pannelli; qui copre davvero tutta la finestra. -->
+  @if (cashPaymentScreenOpen()) {
+  <div class="ui-modal-overlay ui-modal-overlay-fullscreen" [attr.aria-hidden]="false">
+    <div class="ui-modal ui-modal-fullscreen pos-payment-modal" (click)="$event.stopPropagation()">
+            <div class="ui-modal-head">
+              <div>
+                <span class="detail-subtitle">Chiusura · Pagamento</span>
+                <h2 class="op-card-title">{{ cashActiveCustomerLabel() }}</h2>
+              </div>
+              <div class="client-detail-actions">
+                <button type="button" class="btn-ghost" (click)="closeCashPaymentScreen()">← Torna al riepilogo</button>
+              </div>
+            </div>
+            <div class="ui-modal-body pos-payment-modal-body">
+              <!-- Colonna sinistra: come si incassa (documento, sconto, metodo, importi) -->
+              <div class="pos-payment-modal-main">
         <div class="pos-payment-tools">
           <div class="pos-block pos-block-compact">
             <span class="detail-subtitle">Tipo documento</span>
@@ -3601,25 +3628,6 @@
             <span class="detail-subtitle">{{ cashSettlementTitle() }}</span>
             <strong>{{ cashPaymentMethod() }}</strong>
           </div>
-          <div class="pos-payment-summary-grid">
-            <div class="pos-payment-summary-card pos-payment-summary-card-primary">
-              <span>Da incassare</span>
-              <strong>€ {{ cashEffectiveTotal().toLocaleString('it-IT') }}</strong>
-            </div>
-            <div class="pos-payment-summary-card">
-              <span>@if (cashPaymentMethod() === 'misto') { Quota contanti } @else { Ricevuto }</span>
-              <strong>€ {{ cashRegisteredReceivedAmount().toLocaleString('it-IT') }}</strong>
-            </div>
-            <div class="pos-payment-summary-card"
-              [class.is-danger]="cashPaymentMethod() === 'misto' ? cashMixedDifference() !== 0 : cashChange() < 0"
-              [class.is-success]="cashPaymentMethod() === 'misto' ? cashMixedDifference() === 0 : cashChange() >= 0">
-              <span>@if (cashPaymentMethod() === 'misto') { Differenza } @else { Resto }</span>
-              <strong>
-                € {{ (cashPaymentMethod() === 'misto' ? cashMixedDifference() : cashChange()).toLocaleString('it-IT')
-                }}
-              </strong>
-            </div>
-          </div>
           @if (cashPendingTransaction(); as transaction) {
           <div class="pos-payment-warning">
             Cliente con insoluto aperto: {{ transaction.reference }} · € {{ (transaction.total -
@@ -3628,16 +3636,19 @@
           }
           @if (cashHasOffReceiptItems()) {
           <div class="pos-payment-warning"
-            [class.is-blocker]="cashPaymentMethod() === 'pos' || cashPaymentMethod() === 'bonifico'">
-            @if (cashPaymentMethod() === 'misto') {
-            ⚠️ Voci fuori scontrino (€ {{ cashHiddenReceiptTotal().toLocaleString('it-IT') }}): nel pagamento MISTO la
-            quota in CONTANTI deve coprire almeno l'importo fuori scontrino.
+            [class.is-blocker]="cashHasOnlyOffReceiptItems() || cashPaymentMethod() === 'pos' || cashPaymentMethod() === 'bonifico'">
+            @if (cashHasOnlyOffReceiptItems()) {
+            Tutto lo scontrino è fuori scontrino (€ {{ cashHiddenReceiptTotal().toLocaleString('it-IT') }}): non
+            c'è nulla da stampare, quindi l'unico pagamento ammesso è CONTANTI.
+            } @else if (cashPaymentMethod() === 'misto') {
+            Voci fuori scontrino (€ {{ cashHiddenReceiptTotal().toLocaleString('it-IT') }}): nel pagamento MISTO la
+            quota in CONTANTI è fissa e pari all'importo fuori scontrino.
             } @else if (cashPaymentMethod() === 'pos' || cashPaymentMethod() === 'bonifico') {
-            🚫 Voci fuori scontrino presenti: con pagamento ELETTRONICO (POS / Bonifico) NON puoi emettere lo
+            Voci fuori scontrino presenti: con pagamento ELETTRONICO (POS / Bonifico) NON puoi emettere lo
             scontrino.
             Usa Contanti o Misto.
             } @else {
-            💡 Voci fuori scontrino (€ {{ cashHiddenReceiptTotal().toLocaleString('it-IT') }}): pagamento consentito
+            Voci fuori scontrino (€ {{ cashHiddenReceiptTotal().toLocaleString('it-IT') }}): pagamento consentito
             in
             Contanti o Misto (con la parte fuori scontrino obbligatoriamente in contanti).
             }
@@ -3661,12 +3672,19 @@
               <strong>BONIFICO</strong>
               <small>Pagamento tracciato</small>
             </button>
+            <!-- MISTO sparisce quando TUTTO lo scontrino è fuori scontrino: nulla da stampare -->
+            @if (!cashHasOnlyOffReceiptItems()) {
             <button type="button" [class.active]="cashPaymentMethod() === 'misto'"
               [attr.aria-pressed]="cashPaymentMethod() === 'misto'" (click)="setCashPaymentMethod('misto')">
               <strong>MISTO</strong>
               <small>Contanti + elettronico</small>
             </button>
+            }
           </div>
+          <!-- Ricevuto e resto: solo per il pagamento in contanti, l'unico che
+               prevede un resto. Per POS e Bonifico l'incasso coincide col totale,
+               quindi mostriamo un valore fisso e non un campo che sembra modificabile. -->
+          @if (cashPaymentMethod() === 'contanti') {
           <div class="pos-received-row">
             <label class="pos-inline-label pos-inline-label-received">
               <span>Ricevuto €</span>
@@ -3679,13 +3697,9 @@
               Importo esatto
             </button>
           </div>
-          <div class="pos-received-feedback"
-            [class.is-negative]="cashPaymentMethod() === 'misto' ? cashMixedDifference() !== 0 : cashChange() < 0"
-            [class.is-positive]="cashPaymentMethod() === 'misto' ? cashMixedDifference() === 0 : cashChange() >= 0">
-            @if (cashPaymentMethod() === 'misto') {
-            <span>Differenza residua</span>
-            <strong>€ {{ cashMixedDifference().toLocaleString('it-IT') }}</strong>
-            } @else if (cashChange() >= 0) {
+          <div class="pos-received-feedback" [class.is-negative]="cashChange() < 0"
+            [class.is-positive]="cashChange() >= 0">
+            @if (cashChange() >= 0) {
             <span>Resto da dare</span>
             <strong>€ {{ cashChange().toLocaleString('it-IT') }}</strong>
             } @else {
@@ -3693,16 +3707,31 @@
             <strong>€ {{ (cashChange() * -1).toLocaleString('it-IT') }}</strong>
             }
           </div>
+          } @else if (cashPaymentMethod() === 'pos' || cashPaymentMethod() === 'bonifico') {
+          <div class="pos-received-feedback is-positive">
+            <span>Importo incassato</span>
+            <strong>€ {{ cashEffectiveTotal().toLocaleString('it-IT') }}</strong>
+          </div>
+          }
           @if (cashPaymentMethod() === 'misto') {
           <div class="pos-mixed-payment">
+            @if (cashMixedCashIsLocked()) {
+            <p class="pos-mixed-locked-hint">
+              Con voci fuori scontrino la quota <strong>contanti</strong> è fissa: € {{
+              cashMixedCashEffective().toLocaleString('it-IT') }}. La parte elettronica è automatica: € {{
+              cashMixedElectronicEffective().toLocaleString('it-IT') }}.
+            </p>
+            }
             <label class="pos-inline-label">
               <span>Quota contanti €</span>
-              <input type="number" min="0" step="0.01" [value]="cashMixedCashAmount()"
+              <input type="number" min="0" step="0.01" [value]="cashMixedCashEffective()"
+                [readonly]="cashMixedCashIsLocked()" [class.is-locked]="cashMixedCashIsLocked()"
                 (input)="updateCashMixedCashAmount($event)">
             </label>
             <label class="pos-inline-label">
               <span>Quota elettronica €</span>
-              <input type="number" min="0" step="0.01" [value]="cashMixedElectronicAmount()"
+              <input type="number" min="0" step="0.01" [value]="cashMixedElectronicEffective()"
+                [readonly]="cashMixedCashIsLocked()" [class.is-locked]="cashMixedCashIsLocked()"
                 (input)="updateCashMixedElectronicAmount($event)">
             </label>
             <div class="pos-mixed-methods">
@@ -3716,27 +3745,69 @@
                 [attr.aria-pressed]="cashMixedElectronicMethod() === 'bonifico'"
                 (click)="setCashMixedElectronicMethod('bonifico')">Bonifico</button>
             </div>
+            @if (!cashMixedCashIsLocked()) {
             <button type="button" class="btn-ghost btn-sm-fit" (click)="syncCashMixedAmounts()">Ricalcola quota
               contanti</button>
+            }
             <div class="pos-mixed-balance" [class.invalid]="cashMixedDifference() !== 0">
               <span>Differenza residua</span>
               <strong>€ {{ cashMixedDifference().toLocaleString('it-IT') }}</strong>
             </div>
           </div>
           }
+        </div>
+              </div>
+
+              <!-- Colonna destra: il conto e la conferma, sempre sotto controllo -->
+              <aside class="pos-payment-modal-side">
+                <div class="pos-payment-summary-grid">
+                  <div class="pos-payment-summary-card pos-payment-summary-card-primary">
+                    <span>Da incassare</span>
+                    <strong>€ {{ cashEffectiveTotal().toLocaleString('it-IT') }}</strong>
+                  </div>
+                  <div class="pos-payment-summary-card">
+                    <span>@if (cashPaymentMethod() === 'misto') { Quota contanti } @else { Ricevuto }</span>
+                    <strong>€ {{ cashRegisteredReceivedAmount().toLocaleString('it-IT') }}</strong>
+                  </div>
+                  <div class="pos-payment-summary-card"
+                    [class.is-danger]="cashPaymentMethod() === 'misto' ? cashMixedDifference() !== 0 : cashChange() < 0"
+                    [class.is-success]="cashPaymentMethod() === 'misto' ? cashMixedDifference() === 0 : cashChange() >= 0">
+                    <span>@if (cashPaymentMethod() === 'misto') { Differenza } @else { Resto }</span>
+                    <strong>
+                      € {{ (cashPaymentMethod() === 'misto' ? cashMixedDifference() :
+                      cashChange()).toLocaleString('it-IT') }}
+                    </strong>
+                  </div>
+                </div>
+
+          <div class="pos-confirm-context">
+            <span>Cliente · {{ cashActiveCustomerLabel() }}</span>
+            <span>Operatore · {{ cashCurrentOperator() || 'Operatore non selezionato' }}</span>
+            <span>Documento · @if (cashDocumentType() === 'fattura') { Fattura } @else { Scontrino } · {{
+              cashPaymentMethod() }}</span>
+          </div>
 
           <div class="pos-confirm-actions pos-confirm-actions-right">
             <button type="button" class="btn-primary btn-lg" [disabled]="!cashCanFinalizePaidSale()"
               (click)="completeCashSale('pagato')">
               @if (cashDocumentType() === 'fattura') { Emetti fattura } @else { Emetti scontrino }
             </button>
-            <button type="button" class="btn-ghost btn-warning-ghost" [disabled]="!cashCanMarkAsInsoluto()"
-              (click)="completeCashSale('insoluto')">Registra insoluto</button>
-            <button type="button" class="btn-ghost btn-danger-sm" [disabled]="!cashHasSessionContent()"
-              (click)="cancelCashDraft()">Annulla</button>
-            <button type="button" class="btn-ghost" (click)="clearCashCart()">Pulisci</button>
+            @if (!cashCanFinalizePaidSale() && cashFinalizeBlockReason()) {
+            <p class="pos-finalize-hint">{{ cashFinalizeBlockReason() }}</p>
+            }
           </div>
-        </div>
+
+          <!-- Azioni secondarie: staccate dall'incasso per evitare click sbagliati -->
+          <div class="pos-secondary-actions">
+            <span class="pos-secondary-actions-label">Oppure, senza incassare</span>
+            <div class="pos-secondary-actions-row">
+              <button type="button" class="btn-ghost btn-warning-ghost" [disabled]="!cashCanMarkAsInsoluto()"
+                (click)="completeCashSale('insoluto')">Registra insoluto</button>
+              <button type="button" class="btn-ghost btn-danger-sm" [disabled]="!cashHasSessionContent()"
+                (click)="cancelCashDraft()">Annulla</button>
+              <button type="button" class="btn-ghost" (click)="clearCashCart()">Pulisci</button>
+            </div>
+          </div>
 
         <div class="pos-receipt-preview-bar">
           <div class="pos-receipt-preview-copy">
@@ -3750,9 +3821,85 @@
             Apri anteprima
           </button>
         </div>
+              </aside>
+            </div>
+          </div>
+        </div>
+  }
+
+  <!-- Riepilogo espanso a tutto schermo: stessa lista righe del riepilogo,
+       ingrandita quando serve controllare il dettaglio del carrello. -->
+  @if (cashSummaryExpanded()) {
+  <div class="ui-modal-overlay" [attr.aria-hidden]="false">
+    <div class="ui-modal pos-summary-modal" (click)="$event.stopPropagation()">
+      <div class="ui-modal-head">
+        <div>
+          <span class="detail-subtitle">Riepilogo carrello</span>
+          <h2 class="op-card-title">{{ cashActiveCustomerLabel() }}</h2>
+        </div>
+        <div class="client-detail-actions">
+          <button type="button" class="btn-ghost" (click)="closeCashSummaryExpanded()">Chiudi</button>
+        </div>
+      </div>
+      <div class="ui-modal-body pos-summary-modal-body">
+        <ng-container *ngTemplateOutlet="cashCartLinesTpl"></ng-container>
+        <div class="pos-receipt-summary-total">
+          <span>Totale corrente</span>
+          <strong>€ {{ cashSubtotal().toLocaleString('it-IT') }}</strong>
+        </div>
       </div>
     </div>
   </div>
+  }
+
+  <!-- Promemoria insoluti: si apre quando scegli un cliente che ha importi da
+       saldare, così li vedi subito invece di doverli cercare nello storico. -->
+  @if (cashInsolutoPromptOpen()) {
+  <div class="ui-modal-overlay" [attr.aria-hidden]="false">
+    <div class="ui-modal pos-insoluto-modal" (click)="$event.stopPropagation()">
+      <div class="ui-modal-head">
+        <div>
+          <span class="detail-subtitle detail-subtitle-danger">Attenzione · Insoluti aperti</span>
+          <h2 class="op-card-title">{{ cashActiveCustomerLabel() }}</h2>
+        </div>
+        <div class="client-detail-actions">
+          <button type="button" class="btn-ghost" (click)="closeCashInsolutoPrompt()">Continua senza saldare</button>
+        </div>
+      </div>
+      <div class="ui-modal-body pos-insoluto-body">
+        <p class="pos-insoluto-intro">
+          Questo cliente ha
+          <strong>{{ cashSelectedClientPendingTransactions().length }}</strong>
+          {{ cashSelectedClientPendingTransactions().length === 1 ? 'insoluto aperto' : 'insoluti aperti' }}
+          per un totale di <strong>€ {{ cashSelectedClientPendingTotal().toLocaleString('it-IT') }}</strong>.
+          Scegli quale saldare adesso, oppure continua con una nuova vendita.
+        </p>
+        <div class="pos-insoluto-list">
+          @for (transaction of cashSelectedClientPendingTransactions(); track transaction.id) {
+          <div class="pos-insoluto-row">
+            <div class="pos-insoluto-info">
+              <strong>{{ transaction.reference }}</strong>
+              <span>
+                {{ transaction.createdAt.slice(0, 10) }} · {{ transaction.paymentMethod }}
+                @if (transaction.receivedAmount > 0) {
+                · già incassato € {{ transaction.receivedAmount.toLocaleString('it-IT') }}
+                }
+              </span>
+            </div>
+            <div class="pos-insoluto-amount">
+              <span>Da saldare</span>
+              <strong>€ {{ (transaction.total - (transaction.receivedAmount || 0)).toLocaleString('it-IT') }}</strong>
+            </div>
+            <button type="button" class="btn-primary btn-sm-fit" (click)="settleCashInsoluto(transaction.id)">
+              Saldare ora
+            </button>
+          </div>
+          }
+        </div>
+      </div>
+    </div>
+  </div>
+  }
 
   @if (cashReceiptPreviewModalOpen()) {
   <div class="ui-modal-overlay" [attr.aria-hidden]="false">
@@ -7498,8 +7645,19 @@
       </div>
       <form id="opFormSpesa" class="op-form op-form-pro op-form-spesa ui-modal-body ui-modal-body-expense"
         [formGroup]="expenseForm" (ngSubmit)="addExpense()">
-        @if (shouldShowFormValidation(expenseForm)) { <div class="form-error-summary">Inserisci descrizione, importo,
-          categoria e metodo di pagamento.</div> }
+        @if (shouldShowFormValidation(expenseForm)) {
+        <div class="form-error-summary">
+          @if (expenseForm.errors?.['expenseMissingSupplier']) {
+          Indica il fornitore: scegli quello in anagrafica oppure scrivi un fornitore generico.
+          } @else if (expenseForm.errors?.['expenseAmbiguousSupplier']) {
+          Compila un solo fornitore: o quello in anagrafica o quello generico, non entrambi.
+          } @else if (expenseForm.errors?.['expenseDueBeforeExpense']) {
+          La data di scadenza non può essere precedente alla data della spesa.
+          } @else {
+          Inserisci descrizione, importo, categoria e metodo di pagamento.
+          }
+        </div>
+        }
 
         <section class="form-section form-section-sp-1">
           <header class="form-section-head">
@@ -7513,49 +7671,83 @@
                 placeholder="Es. Canone mensile fibra negozio">@if (hasFieldError(expenseForm, 'description')) {
               <small class="field-error">{{ fieldError(expenseForm, 'description', 'Descrizione') }}</small> }</label>
 
-            <!-- ⭐ GRUPPO TOGGLE TIPOLOGIA IVA (chip pill affiancati, 8pt grid) -->
-            <div class="wide-field vat-toggle-row">
-              <!-- Toggle 1 · Importo già IVATO (default ON → comportamento Italia) -->
-              <div class="chip-toggle">
-                <button type="button" class="chip-pill chip-pill-left"
-                  [class.active]="expenseForm.controls.amountAlreadyIvato.value"
-                  (click)="setExpenseAlreadyIvato('ivato')">Importo già IVA
-                  inclusa</button>
-                <button type="button" class="chip-pill chip-pill-right"
-                  [class.active]="!expenseForm.controls.amountAlreadyIvato.value"
-                  (click)="setExpenseAlreadyIvato('netto')">Importo
-                  NETTO (senza IVA)</button>
+            <!-- ⭐ BLOCCO IVA GUIDATO: due domande chiare + risultato live -->
+            <div class="wide-field vat-block">
+              <div class="vat-block-head">
+                <span class="vat-block-title">Come calcolo l'IVA</span>
+                <span class="vat-block-hint">Indica se l'importo che digiti comprende già l'IVA</span>
               </div>
-              <!-- Toggle 2 · Scorpora IVA (VISIBILE SOLO se toggle 1 = Importo già IVATO) -->
+
+              <!-- Domanda 1 · L'importo inserito è ivato o netto? -->
+              <div class="vat-choice" role="group" aria-label="Tipo di importo inserito">
+                <button type="button" class="vat-opt" [class.active]="expenseForm.controls.amountAlreadyIvato.value"
+                  (click)="setExpenseAlreadyIvato('ivato')">
+                  <span class="vat-opt-title">Già con IVA inclusa</span>
+                  <span class="vat-opt-sub">Es. totale fattura 122,00 €</span>
+                </button>
+                <button type="button" class="vat-opt" [class.active]="!expenseForm.controls.amountAlreadyIvato.value"
+                  (click)="setExpenseAlreadyIvato('netto')">
+                  <span class="vat-opt-title">Senza IVA (netto)</span>
+                  <span class="vat-opt-sub">Es. imponibile 100,00 €</span>
+                </button>
+              </div>
+
+              <!-- Domanda 2 · Solo se l'importo è già ivato: scorporo o esente? -->
               @if (expenseForm.controls.amountAlreadyIvato.value) {
-              <div class="chip-toggle">
-                <button type="button" class="chip-pill chip-pill-left"
-                  [class.active]="expenseForm.controls.amountSplitVat.value" (click)="setExpenseSplitVat(true)">Scorpora
-                  IVA
-                  automaticamente</button>
-                <button type="button" class="chip-pill chip-pill-right"
-                  [class.active]="!expenseForm.controls.amountSplitVat.value"
-                  (click)="setExpenseSplitVat(false)">Importo esente (IVA
-                  0)</button>
+              <div class="vat-choice vat-choice-sub" role="group" aria-label="Gestione IVA">
+                <button type="button" class="vat-opt vat-opt-sm"
+                  [class.active]="expenseForm.controls.amountSplitVat.value" (click)="setExpenseSplitVat(true)">
+                  <span class="vat-opt-title">Scorpora l'IVA automaticamente</span>
+                </button>
+                <button type="button" class="vat-opt vat-opt-sm"
+                  [class.active]="!expenseForm.controls.amountSplitVat.value" (click)="setExpenseSplitVat(false)">
+                  <span class="vat-opt-title">Operazione esente (IVA 0)</span>
+                </button>
               </div>
               }
-              <!-- Toggle 3 · Reverse Charge (sempre visibile, indipendente) -->
-              <button type="button" class="chip-pill chip-pill-single chip-pill-outline"
-                [class.active]="expenseForm.controls.amountIsReverseCharge.value"
-                (click)="toggleExpenseReverseCharge()">
-                {{ expenseIsReverseChargeOption.label }}
-              </button>
+
+              <!-- Risultato sempre visibile: imponibile · IVA · totale -->
+              <div class="vat-result">
+                <div class="vat-result-item">
+                  <span>Imponibile</span>
+                  <strong>€ {{ expenseFormNetPreview().toLocaleString('it-IT', { minimumFractionDigits: 2,
+                    maximumFractionDigits: 2 }) }}</strong>
+                </div>
+                <div class="vat-result-item">
+                  <span>IVA</span>
+                  <strong>€ {{ expenseFormVatPreview().toLocaleString('it-IT', { minimumFractionDigits: 2,
+                    maximumFractionDigits: 2 }) }}</strong>
+                </div>
+                <div class="vat-result-item vat-result-total">
+                  <span>Totale</span>
+                  <strong>€ {{ expenseFormGrossFinalPreview().toLocaleString('it-IT', { minimumFractionDigits: 2,
+                    maximumFractionDigits: 2 }) }}</strong>
+                </div>
+              </div>
+
+              <!-- Opzioni avanzate: Reverse Charge (richiudibile) -->
+              <details class="vat-adv" [open]="expenseForm.controls.amountIsReverseCharge.value">
+                <summary>Opzioni avanzate</summary>
+                <label class="vat-adv-check">
+                  <input type="checkbox" [checked]="expenseForm.controls.amountIsReverseCharge.value"
+                    (change)="toggleExpenseReverseCharge()">
+                  <span class="vat-adv-text">
+                    <strong>Operazione con IVA inversa (Reverse Charge)</strong>
+                    <small>Es. forniture UE/extra UE: l'IVA è a carico del committente e in fattura va € 0.</small>
+                  </span>
+                </label>
+              </details>
             </div>
 
-            <!-- Importo € · Label dinamica in base al toggle 1 -->
+            <!-- Importo € · Label dinamica in base alla scelta IVA -->
             <label [class.has-error]="hasFieldError(expenseForm, 'amountGross')">
               <span>
                 @if (expenseForm.controls.amountIsReverseCharge.value) {
                 Importo (Reverse Charge) € *
                 } @else if (expenseForm.controls.amountAlreadyIvato.value) {
-                Importo TOTALE (iva inclusa) € *
+                Importo totale (IVA inclusa) € *
                 } @else {
-                Importo NETTO (senza IVA) € *
+                Importo netto (senza IVA) € *
                 }
               </span>
               <input type="number" min="0" step="0.01" formControlName="amountGross" placeholder="0,00">
@@ -7586,35 +7778,6 @@
             <label [class.has-error]="hasFieldError(expenseForm, 'dueDate')"><span>Data scadenza *</span><input
                 type="date" formControlName="dueDate"></label>
           </div>
-
-          <!-- ⭐ Calcolo IVA automatico (anteprima live) ·
-               Label anteprima adattiva in base ai toggle -->
-          <div class="detail-note">
-            <span>
-              @if (expenseForm.controls.amountIsReverseCharge.value) {
-              Reverse Charge (Italia): IVA inversa (€ 0)
-              } @else if (!expenseForm.controls.amountAlreadyIvato.value) {
-              Calcolo IVA (NETTO + IVA)
-              } @else if (!expenseForm.controls.amountSplitVat.value) {
-              Importo già IVATO · Esente (IVA 0 per legge)
-              } @else {
-              Calcolo IVA automatico (scorporo)
-              }
-            </span>
-            <p>
-              Imponibile: €
-              {{ expenseFormNetPreview().toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2
-              })
-              }}
-              · IVA: €
-              {{ expenseFormVatPreview().toLocaleString('it-IT', { minimumFractionDigits: 2, maximumFractionDigits: 2
-              })
-              }}
-              · Totale: €
-              {{ expenseFormGrossFinalPreview().toLocaleString('it-IT', { minimumFractionDigits: 2,
-              maximumFractionDigits: 2 }) }}
-            </p>
-          </div>
         </section>
 
         <section class="form-section form-section-sp-2">
@@ -7636,7 +7799,7 @@
                   obbligatoria</small> }</label>
               <div class="sp-2-col sp-2-col-supplier spesa-supplier-row">
                 <label class="spesa-supplier-select">
-                  <span>Fornitore anagrafica</span>
+                  <span>Fornitore in anagrafica</span>
                   <select formControlName="supplierId">
                     <option value="">Utenza generica</option>@for (supplier of allExpenseSuppliers(); track
                     supplier.id)
@@ -7648,8 +7811,8 @@
                   (click)="openClientModal(); contactModalKind.set('fornitore')">+ Nuovo fornitore</button>
               </div>
             </div>
-            <label class="wide-field"><span>Fornitore generico</span><input type="text"
-                formControlName="genericSupplierLabel" placeholder="Solo se non presente in anagrafica"></label>
+            <label class="wide-field"><span>Fornitore generico (se non in elenco)</span><input type="text"
+                formControlName="genericSupplierLabel" placeholder="Es. Fornitore non ancora censito"></label>
           </div>
         </section>
 
@@ -7669,7 +7832,7 @@
                 obbligatorio</small> }</label>
 
             <!-- ⭐ Provider pagamento integrato (Stripe, Bonifico, Contanti, …) -->
-            <label><span>Provider pagamento</span>
+            <label><span>Provider integrato</span>
               <select formControlName="paymentProviderId">
                 <option value="">Nessuno · Pagamento standard (esterno al gestionale)</option>
                 @for (pp of data.paymentProviders(); track pp.id) {
@@ -7692,8 +7855,8 @@
                  (Automatico abilitabile solo se Tipo=Ricorrente/Rateale OPPURE se provider scelto supporta auto) -->
             <label><span>Esecuzione pagamento</span>
               <select [formControl]="$any(expenseForm.controls).paymentExecution">
-                <option value="manuale">🔘 Manuale · Decido io quando pagare</option>
-                <option value="automatico">⚡ Automatico · Addebito programmato</option>
+                <option value="manuale">Manuale · Decido io quando pagare</option>
+                <option value="automatico">Automatico · Addebito programmato</option>
               </select>
             </label>
 
@@ -7716,13 +7879,13 @@
           </div>
 
           <!-- Note pagamento (sempre visibile) + disclaimer modificabilità post save -->
-          <div style="margin-top:0.5rem; display:grid; gap:0.4rem;">
-            <label class="wide-field" style="margin:0;"><span>Note pagamento (causale, RIF, mandato SDD…)</span>
+          <div class="expense-notes-zone">
+            <label class="wide-field"><span>Note pagamento (causale, RIF, mandato SDD…)</span>
               <input type="text" [formControl]="$any(expenseForm.controls).paymentNotes"
                 placeholder="Es. Mandato SDDR12345 / Causale: Fattura n. ...">
             </label>
-            <div class="detail-note" style="margin:0;">
-              <span>💡 Pagamento modificabile dopo la registrazione</span>
+            <div class="detail-note">
+              <span>Pagamento modificabile dopo la registrazione</span>
               <p>
                 Tutte le impostazioni (provider, manuale / automatico, data, note) possono essere cambiate in
                 qualsiasi momento: clicca la riga di una spesa già registrata per modificarla.
@@ -8267,7 +8430,7 @@
 
       <!-- MODALE: Creazione/reset credenziali Portale (v2) -->
       @if (epCredentialsModalOpen()) {
-      <div class="ep-modal-mask" (click)="epCloseCredentialsModal()">
+      <div class="ep-modal-mask" uiBackdropClose (uiBackdropClose)="epCloseCredentialsModal()">
         <div class="ep-modal-body ep-modal-medium" (click)="$event.stopPropagation()">
           <div class="ep-detail-head">
             <div>
@@ -10018,7 +10181,7 @@
 
       <!-- Modale Scanner Barcode / QR Code (fotocamera) -->
       @if (epScannerVisible()) {
-      <div class="ep-modal-mask ep-scanner-mask" (click)="epCloseScanner()">
+      <div class="ep-modal-mask ep-scanner-mask" uiBackdropClose (uiBackdropClose)="epCloseScanner()">
         <div class="ep-modal-body ep-scanner-body" (click)="$event.stopPropagation()">
           <div class="ep-detail-head">
             <h3>📷 Scansiona codice a barre / QR</h3>
@@ -10271,7 +10434,7 @@
 
     <!-- MODALE: Editor nuova / modifica comunicazione -->
     @if (epAdminCommEditorOpen()) {
-    <div class="ep-modal-mask" (click)="epAdminCloseCommEditor()">
+    <div class="ep-modal-mask" uiBackdropClose (uiBackdropClose)="epAdminCloseCommEditor()">
       <div class="ep-modal-body ep-modal-large" (click)="$event.stopPropagation()">
         <div class="ep-detail-head">
           <div>
@@ -11104,6 +11267,83 @@
             </button>
             }
           </div>
+        </section>
+
+        <!-- Orari di apertura e chiusura (mattina + pomeriggio) -->
+        <section class="store-sec">
+          <h3 class="store-sec-title"><span>🕒</span> Orari di apertura e chiusura</h3>
+          <p class="text-muted small" style="margin: -0.2rem 0 0.9rem 0;">
+            Scegli per ogni giorno se sei a <strong>orario continuato</strong> (una sola fascia, es. 09:00–19:00)
+            oppure <strong>con pausa</strong> (mattina + pomeriggio, es. 09:00–13:00 e 15:00–19:00).
+            Lascia vuoto un campo se quella fascia non viene usata.
+            I giorni impostati come <strong>chiusi</strong> qui sopra non richiedono orari.
+          </p>
+
+          <div class="store-table-wrap">
+            <table class="store-table store-hours-table">
+              <thead>
+                <tr>
+                  <th class="store-hours-col-day">Giorno</th>
+                  <th class="store-hours-col-type">Tipo</th>
+                  <th>Apertura</th>
+                  <th>Chiusura</th>
+                  <th class="store-hours-col-sep">2ª fascia · apertura</th>
+                  <th>2ª fascia · chiusura</th>
+                  <th class="store-hours-col-summary">Riepilogo</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (g of STORE_WEEKDAY_KEYS; track g.key) {
+                <tr [class.store-hours-row-closed]="storeClosingDaysWeekly()[g.key]">
+                  <td class="store-td-em">
+                    <strong>{{ g.label }}</strong>
+                    @if (storeClosingDaysWeekly()[g.key]) {
+                    <span class="store-hours-badge-closed">Chiuso</span>
+                    }
+                  </td>
+                  <td>
+                    <button type="button" class="store-hours-mode"
+                      [class.is-continuous]="storeOpeningHours()[g.key].continuous"
+                      [disabled]="storeClosingDaysWeekly()[g.key]"
+                      [attr.aria-pressed]="storeOpeningHours()[g.key].continuous"
+                      [attr.aria-label]="g.label + ' orario continuato'"
+                      (click)="toggleStoreContinuity(g.key)">
+                      {{ storeOpeningHours()[g.key].continuous ? 'Continuato' : 'Con pausa' }}
+                    </button>
+                  </td>
+                  <td>
+                    <input type="time" class="store-hours-input" [value]="storeOpeningHours()[g.key].amFrom"
+                      [disabled]="storeClosingDaysWeekly()[g.key]" [attr.aria-label]="g.label + ' apertura'"
+                      (change)="setStoreOpeningHour(g.key, 'amFrom', $any($event.target).value)">
+                  </td>
+                  <td>
+                    <input type="time" class="store-hours-input" [value]="storeOpeningHours()[g.key].amTo"
+                      [disabled]="storeClosingDaysWeekly()[g.key]" [attr.aria-label]="g.label + ' chiusura'"
+                      (change)="setStoreOpeningHour(g.key, 'amTo', $any($event.target).value)">
+                  </td>
+                  <td class="store-hours-cell-sep">
+                    <input type="time" class="store-hours-input" [value]="storeOpeningHours()[g.key].pmFrom"
+                      [disabled]="storeClosingDaysWeekly()[g.key] || storeOpeningHours()[g.key].continuous"
+                      [attr.aria-label]="g.label + ' 2ª fascia apertura'"
+                      (change)="setStoreOpeningHour(g.key, 'pmFrom', $any($event.target).value)">
+                  </td>
+                  <td>
+                    <input type="time" class="store-hours-input" [value]="storeOpeningHours()[g.key].pmTo"
+                      [disabled]="storeClosingDaysWeekly()[g.key] || storeOpeningHours()[g.key].continuous"
+                      [attr.aria-label]="g.label + ' 2ª fascia chiusura'"
+                      (change)="setStoreOpeningHour(g.key, 'pmTo', $any($event.target).value)">
+                  </td>
+                  <td class="store-hours-summary">
+                    {{ storeClosingDaysWeekly()[g.key] ? 'Chiuso' : storeHoursSummary(g.key) }}
+                  </td>
+                </tr>
+                }
+              </tbody>
+            </table>
+          </div>
+          <p class="text-muted small" style="margin: -0.3rem 0 0.9rem 0;">
+            Gli orari sono <strong>informativi</strong>: vengono salvati e mostrati qui, senza bloccare appuntamenti o turni.
+          </p>
         </section>
 
         <!-- Aperture straordinarie -->
@@ -13618,10 +13858,12 @@
             <span>Qualifica</span>
             <input type="text" formControlName="jobTitle" placeholder="Es. Installatore (opzionale)" autocomplete="off">
           </label>
+          @if (cashOperatorEmploymentType() !== 'titolare') {
           <label>
             <span>Ore settimanali</span>
             <input type="number" min="0" max="60" formControlName="contractHoursWeekly">
           </label>
+          }
           <label class="employee-field-wide">
             <span>Stato</span>
             <select formControlName="active">
@@ -13669,11 +13911,13 @@
             <input type="text" [value]="employee.jobTitle" (input)="updateSelectedEmployeeJobTitle($event)"
               placeholder="Es. Installatore (opzionale)">
           </label>
+          @if (employee.employmentType !== 'titolare') {
           <label>
             <span>Ore settimanali</span>
             <input type="number" min="0" max="60" [value]="employee.contractHoursWeekly"
               (input)="updateSelectedEmployeeContractHours($event)">
           </label>
+          }
           <label>
             <span>Stato</span>
             <select [value]="employee.active ? 'true' : 'false'" (change)="updateSelectedEmployeeActive($event)">

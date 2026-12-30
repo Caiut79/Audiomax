@@ -1,6 +1,6 @@
 import { Routes } from '@angular/router';
 
-import { authGuard, guestGuard } from './auth.guard';
+import { authGuard, guestGuard, roleGuard } from './auth.guard';
 import { crmSections } from './crm-sections';
 
 export const routes: Routes = [
@@ -37,6 +37,17 @@ export const routes: Routes = [
       standalonePortal: true,
     },
   },
+  // ✅ Link protetto da token segreto (capability URL): il modulo viene mostrato
+  // solo se il token nell'URL coincide con quello salvato sul contatto.
+  {
+    path: 'privacy-consent/:clientId/:secret',
+    loadComponent: () =>
+      import('./privacy-consent-page').then((module) => module.PrivacyConsentPageComponent),
+    title: 'Audiomax CRM | Consensi Privacy',
+    data: {
+      standalonePortal: true,
+    },
+  },
   // ✅ EP v3: Portale Dipendenti STANDALONE — senza shell CRM condivisa (no sidebar, no topbar gestionale)
   // Renderizza solo il portalino dedicato del dipendente.
   {
@@ -58,7 +69,13 @@ export const routes: Routes = [
       loadComponent: () =>
         import('./section-page').then((module) => module.SectionPageComponent),
       title: `Audiomax CRM | ${section.label}`,
-      canActivate: [authGuard],
+      // Il Registro attività è riservato al titolare: oltre all'autenticazione
+      // serve una guardia di ruolo, così non è raggiungibile via URL diretto
+      // da un profilo "Operativo".
+      canActivate:
+        section.id === 'registro'
+          ? [authGuard, roleGuard({ ownerOnly: true })]
+          : [authGuard],
       data: {
         sectionId: section.id,
         standalonePortal: false,

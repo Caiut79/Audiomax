@@ -161,7 +161,7 @@
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border-subtle));
   color: var(--accent);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 600;
 
   &.auth-brand-chip-muted {
@@ -275,7 +275,7 @@
 
   code {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 0.74rem;
+    font-size: 0.75rem;
     padding: 0.05rem 0.28rem;
     border-radius: var(--radius-sm);
     background: var(--accent-soft);
@@ -393,7 +393,7 @@
 
 .auth-remember-note {
   margin: -0.35rem 0 0;
-  font-size: 0.74rem;
+  font-size: 0.75rem;
   line-height: 1.35;
   color: var(--text-soft);
 }
@@ -439,7 +439,7 @@
   justify-content: space-between;
   gap: 0.5rem;
   flex-wrap: wrap;
-  font-size: 0.72rem;
+  font-size: 0.75rem;
 }
 
 .auth-strength {
@@ -498,7 +498,7 @@
 
   p {
     margin: 0.15rem 0 0;
-    font-size: 0.74rem;
+    font-size: 0.75rem;
     color: var(--text-muted);
     line-height: 1.4;
   }

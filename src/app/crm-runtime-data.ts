@@ -95,6 +95,15 @@ export interface ClientPrivacyProfile {
   dataRetentionNote: string;
   remoteConsentStatus: 'non-inviato' | 'da-inviare' | 'inviato' | 'completato' | 'revocato';
   remoteConsentUrl: string | null;
+  /**
+   * Token segreto associato al link pubblico dei consensi (capability URL).
+   * Il link è `/privacy-consent/<clientId>/<secret>`: senza il token corretto
+   * il modulo non viene mostrato. Assente nei dati creati prima di questa
+   * protezione (link legacy).
+   */
+  remoteConsentSecret?: string | null;
+  /** Scadenza del link pubblico (ISO). Superata, il link non è più valido. */
+  remoteConsentExpiresAt?: string | null;
   emailMarketing: ClientConsentFlag;
   whatsappMarketing: ClientConsentFlag;
   fidelityProfiling: ClientConsentFlag;
@@ -917,6 +926,27 @@ export interface PortalSettings {
   inventoryWriteMode: 'solo-lettura' | 'aggiorna' | 'aggiungi';
 }
 
+/** Giorni della settimana usati dalle impostazioni "Orari Negozio". */
+export type StoreWeekdayKey = 'lun' | 'mar' | 'mer' | 'gio' | 'ven' | 'sab' | 'dom';
+
+/**
+ * Orari di apertura/chiusura di un singolo giorno (solo informativi).
+ * Prevede due fasce: mattina (amFrom → amTo) e pomeriggio (pmFrom → pmTo).
+ * Una stringa vuota indica fascia non utilizzata; gli orari sono in formato "HH:MM".
+ * Se `continuous` è true il giorno è a orario continuato: si usa la sola prima
+ * fascia (amFrom → amTo) e la seconda viene ignorata.
+ */
+export interface StoreDayOpeningHours {
+  continuous: boolean;
+  amFrom: string;
+  amTo: string;
+  pmFrom: string;
+  pmTo: string;
+}
+
+/** Orari di apertura/chiusura per ciascun giorno della settimana. */
+export type StoreOpeningHours = Record<StoreWeekdayKey, StoreDayOpeningHours>;
+
 export interface AudiomaxState {
   clients: ClientRecord[];
   quotes: QuoteRecord[];
@@ -959,6 +989,8 @@ export interface AudiomaxState {
   storeClosingDaysWeekly: Record<'lun' | 'mar' | 'mer' | 'gio' | 'ven' | 'sab' | 'dom', boolean>;
   storeExtraOpeningDates: Array<{ id: string; date: string; note?: string }>;
   storeBulkClosures: Array<{ id: string; startDate: string; endDate: string; reason: string }>;
+  // Orari di apertura/chiusura per giorno (mattina + pomeriggio) — solo informativi
+  storeOpeningHours: StoreOpeningHours;
 }
 
 export function createClientPrivacyProfile(config?: {
@@ -971,6 +1003,8 @@ export function createClientPrivacyProfile(config?: {
   fidelityProfiling?: boolean;
   remoteConsentStatus?: ClientPrivacyProfile['remoteConsentStatus'];
   remoteConsentUrl?: string | null;
+  remoteConsentSecret?: string | null;
+  remoteConsentExpiresAt?: string | null;
 }): ClientPrivacyProfile {
   const timestamp = new Date().toISOString();
   const channel = config?.channel ?? 'crm';
@@ -985,6 +1019,8 @@ export function createClientPrivacyProfile(config?: {
     dataRetentionNote: 'Dati trattati per gestione cliente, agenda, cassa e assistenza nel rispetto del principio di minimizzazione.',
     remoteConsentStatus: config?.remoteConsentStatus ?? 'da-inviare',
     remoteConsentUrl: config?.remoteConsentUrl ?? null,
+    remoteConsentSecret: config?.remoteConsentSecret ?? null,
+    remoteConsentExpiresAt: config?.remoteConsentExpiresAt ?? null,
     emailMarketing: {
       granted: config?.emailMarketing ?? false,
       grantedAt: config?.emailMarketing ? timestamp : null,
@@ -2169,6 +2205,16 @@ export const initialAudiomaxState: AudiomaxState = {
   storeClosingDaysWeekly: { lun: false, mar: false, mer: false, gio: false, ven: false, sab: false, dom: true }, // Domenica = chiusa di default
   storeExtraOpeningDates: [],
   storeBulkClosures: [],
+  // Orari apertura/chiusura: vuoti finché il titolare non li configura in Impostazioni.
+  storeOpeningHours: {
+    lun: { continuous: false, amFrom: '', amTo: '', pmFrom: '', pmTo: '' },
+    mar: { continuous: false, amFrom: '', amTo: '', pmFrom: '', pmTo: '' },
+    mer: { continuous: false, amFrom: '', amTo: '', pmFrom: '', pmTo: '' },
+    gio: { continuous: false, amFrom: '', amTo: '', pmFrom: '', pmTo: '' },
+    ven: { continuous: false, amFrom: '', amTo: '', pmFrom: '', pmTo: '' },
+    sab: { continuous: false, amFrom: '', amTo: '', pmFrom: '', pmTo: '' },
+    dom: { continuous: false, amFrom: '', amTo: '', pmFrom: '', pmTo: '' },
+  },
 };
 
 /**

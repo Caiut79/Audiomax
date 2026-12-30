@@ -1,0 +1,78 @@
+@if (tour.active()) {
+<section class="tour-window" [class.is-minimized]="tour.minimized()" [style.left.px]="tour.windowRect().x"
+  [style.top.px]="tour.windowRect().y" [style.width.px]="tour.windowRect().w"
+  [style.height.px]="tour.minimized() ? null : tour.windowRect().h" role="complementary"
+  aria-label="Tutorial guidato">
+
+  <!-- Intestazione: trascinabile per spostare la finestra -->
+  <header class="tour-head" (pointerdown)="onHeaderPointerDown($event)">
+    <span class="tour-head-mark" aria-hidden="true">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+        stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3 3 8l9 5 9-5-9-5Z" />
+        <path d="M3 14l9 5 9-5" />
+      </svg>
+    </span>
+    <div class="tour-head-text">
+      <strong>Tutorial guidato</strong>
+      <span class="tour-head-count">Passo {{ tour.currentIndex() + 1 }} di {{ tour.total }}</span>
+    </div>
+    <div class="tour-head-actions">
+      <button type="button" class="tour-icon-btn" (click)="tour.toggleMinimize()"
+        [attr.aria-label]="tour.minimized() ? 'Ripristina la finestra' : 'Riduci a linguetta'"
+        [attr.title]="tour.minimized() ? 'Ripristina' : 'Riduci'">
+        @if (tour.minimized()) {
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 3v4H4M16 21v-4h4M3 8l5 5M21 16l-5-5" />
+        </svg>
+        } @else {
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round">
+          <path d="M5 12h14" />
+        </svg>
+        }
+      </button>
+      <button type="button" class="tour-icon-btn" (click)="tour.suspend()" aria-label="Sospendi il tutorial"
+        title="Sospendi (riprendi quando vuoi)">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round">
+          <path d="M6 6l12 12M18 6 6 18" />
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  @if (!tour.minimized()) {
+  <!-- Barra di avanzamento -->
+  <div class="tour-progress" aria-hidden="true">
+    <span [style.width.%]="tour.progress()"></span>
+  </div>
+
+  <div class="tour-body">
+    <h3 class="tour-step-title">{{ tour.currentStep().title }}</h3>
+    <p class="tour-step-body">{{ tour.currentStep().body }}</p>
+  </div>
+
+  <footer class="tour-foot">
+    <button type="button" class="tour-link" (click)="tour.disable()">Non mostrare più</button>
+    <div class="tour-foot-nav">
+      <button type="button" class="tour-btn tour-btn-ghost" (click)="tour.prev()" [disabled]="tour.isFirst()">
+        Indietro
+      </button>
+      <button type="button" class="tour-btn tour-btn-primary" (click)="tour.next()">
+        {{ tour.isLast() ? 'Concludi' : 'Avanti' }}
+      </button>
+    </div>
+  </footer>
+
+  <!-- Maniglia di ridimensionamento (angolo in basso a destra) -->
+  <span class="tour-resize-handle" (pointerdown)="onResizePointerDown($event)" aria-hidden="true">
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"
+      stroke-linecap="round">
+      <path d="M11 4 4 11M11 8l-3 3" />
+    </svg>
+  </span>
+  }
+</section>
+}

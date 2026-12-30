@@ -1,8 +1,9 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
+import type { User } from '@supabase/supabase-js';
 
 import { BrowserStorageService } from './browser-storage.service';
-import { supabaseConfig } from './supabase.config';
-import { SupabaseService } from './supabase.service';
+import { supabaseAuthEnabled, supabaseConfig } from './supabase.config';
+import { SupabaseService, setAuthSessionPersistence } from './supabase.service';
 
 /** Ruolo dell'account che accede al gestionale. */
 export type AppAccountRole = 'azienda' | 'super-admin';
@@ -62,6 +63,12 @@ export interface AuthSession {
   staffId?: string;
   /** Nome mostrato in topbar per gli accessi staff. */
   displayName?: string;
+  /**
+   * Data di scadenza della licenza dell'azienda (ISO 8601) oppure null.
+   * In modalità Supabase arriva dai claim del JWT; è opzionale per
+   * retro-compatibilità con le sessioni salvate prima di questo campo.
+   */
+  licenseExpiresAt?: string | null;
   issuedAt: number;
 }
 
@@ -153,6 +160,12 @@ export class AuthService {
   private readonly iterations = 210000;
   private readonly keyBytes = 32;
   private readonly saltBytes = 16;
+  /**
+   * Scadenza massima di una sessione gestionale (30 giorni). Con "Rimani
+   * connesso" la sessione vive in localStorage: senza questo limite resterebbe
+   * valida potenzialmente per sempre. Scaduta, si torna alla pagina di login.
+   */
+  private readonly maxSessionAgeMs = 30 * 24 * 60 * 60 * 1000;
 
   /** Sessione attiva (null = nessun accesso). */
   readonly session = signal<AuthSession | null>(null);
@@ -200,9 +213,112 @@ export class AuthService {
     return this.staffRole() === 'operativo' ? 'Operativo' : 'Titolare';
   });
 
+  /**
+   * Data di scadenza della licenza dell'azienda collegata (ISO 8601) oppure null.
+   * In modalità Supabase arriva dai claim del JWT; se manca (es. sessioni
+   * precedenti o accesso locale) ripieghiamo sulla riga account riletta dal DB.
+   */
+  readonly licenseExpiresAt = computed<string | null>(
+    () => this.session()?.licenseExpiresAt ?? this.currentAccount()?.licenseExpiresAt ?? null,
+  );
+
+  /**
+   * Giorni di calendario mancanti alla scadenza della licenza.
+   * `null` = nessuna scadenza nota o valida. Valori negativi = già scaduta.
+   * Il conteggio è per giorno (ignora l'ora) così resta stabile durante la
+   * giornata ed è coerente con il promemoria mostrato all'avvio.
+   */
+  readonly licenseDaysLeft = computed<number | null>(() => {
+    const iso = this.licenseExpiresAt();
+    if (!iso) {
+      return null;
+    }
+    const expiresAt = new Date(iso);
+    if (Number.isNaN(expiresAt.getTime())) {
+      return null;
+    }
+    const msPerDay = 24 * 60 * 60 * 1000;
+    const today = new Date();
+    const expiryDay = Date.UTC(expiresAt.getFullYear(), expiresAt.getMonth(), expiresAt.getDate());
+    const todayDay = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+    return Math.round((expiryDay - todayDay) / msPerDay);
+  });
+
   constructor() {
-    this.restoreSession();
-    this.backendProbe = this.probeAuthBackend();
+    this.backendProbe = this.initializeAuth();
+  }
+
+  /**
+   * Prepara il servizio in base al quadro di autenticazione attivo.
+   * In modalità Supabase Auth la sessione è gestita da supabase-js: la
+   * rileggiamo in modo asincrono e ascoltiamo il logout per allineare l'app.
+   */
+  private async initializeAuth(): Promise<boolean> {
+    if (supabaseAuthEnabled) {
+      this.supabase.client?.auth.onAuthStateChange((event) => {
+        if (event === 'SIGNED_OUT') {
+          this.session.set(null);
+          this.currentAccount.set(null);
+        }
+      });
+      // Seme sincrono: così gli altri servizi (che leggono il tenant nel
+      // costruttore) trovano già la sessione senza attendere il round-trip.
+      this.seedSessionFromSupabaseStorage();
+      await this.restoreSupabaseSession();
+    } else {
+      this.restoreSession();
+    }
+
+    return this.probeAuthBackend();
+  }
+
+  /** Project ref Supabase, usato per ricostruire la chiave di storage del token. */
+  private supabaseProjectRef(): string | null {
+    const url = supabaseConfig.url.trim();
+    if (!url) {
+      return null;
+    }
+    try {
+      return new URL(url).hostname.split('.')[0];
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * In modalità Supabase Auth la sessione è ripristinata in modo asincrono da
+   * supabase-js: potrebbe però concludersi dopo la creazione degli altri
+   * servizi, che leggono il tenant nel costruttore. Per evitare quella finestra
+   * leggiamo subito il token salvato da supabase-js (`sb-<ref>-auth-token`) e
+   * ne ricostruiamo la sessione in modo sincrono.
+   */
+  private seedSessionFromSupabaseStorage(): void {
+    const projectRef = this.supabaseProjectRef();
+    if (!projectRef) {
+      return;
+    }
+
+    const key = `sb-${projectRef}-auth-token`;
+    const raw = this.storage.getItem(key, 'local') ?? this.storage.getItem(key, 'session');
+    if (!raw) {
+      return;
+    }
+
+    try {
+      const parsed = JSON.parse(raw) as { user?: User };
+      if (!parsed?.user || this.supabaseStatusBlock(parsed.user)) {
+        return;
+      }
+      const session = this.sessionFromSupabaseUser(parsed.user);
+      if (session) {
+        this.session.set(session);
+        if (!session.staffId) {
+          this.currentAccount.set(this.accountFromSession(session));
+        }
+      }
+    } catch {
+      // Storage non leggibile: il ripristino asincrono farà da fallback.
+    }
   }
 
   // ==========================================================================
@@ -222,7 +338,47 @@ export class AuthService {
       return;
     }
 
+    // Sessione scaduta: la trattiamo come non valida e puliamo le copie locali,
+    // così l'utente torna alla pagina di login.
+    if (typeof stored.issuedAt === 'number' && Date.now() - stored.issuedAt > this.maxSessionAgeMs) {
+      void this.logout();
+      return;
+    }
+
     this.session.set(stored);
+  }
+
+  /**
+   * Recupera la sessione gestita da Supabase Auth (modalità
+   * `supabaseAuthEnabled`). Il tenant e il ruolo arrivano dai claim del JWT,
+   * quindi non serve leggere app_accounts.
+   */
+  private async restoreSupabaseSession(): Promise<void> {
+    const client = this.supabase.client;
+    if (!client) {
+      return;
+    }
+
+    const { data } = await client.auth.getSession();
+    const user = data.session?.user;
+    if (!user) {
+      return;
+    }
+
+    if (this.supabaseStatusBlock(user)) {
+      await client.auth.signOut();
+      return;
+    }
+
+    const session = this.sessionFromSupabaseUser(user);
+    if (!session) {
+      return;
+    }
+
+    this.session.set(session);
+    if (!session.staffId) {
+      this.currentAccount.set(this.accountFromSession(session));
+    }
   }
 
   /**
@@ -244,6 +400,7 @@ export class AuthService {
       staffRole: staff?.staffRole ?? 'titolare',
       staffId: staff?.staffId,
       displayName: staff?.displayName,
+      licenseExpiresAt: account.licenseExpiresAt,
       issuedAt: Date.now(),
     };
 
@@ -261,12 +418,46 @@ export class AuthService {
     }
   }
 
-  /** Chiude la sessione e cancella le copie locali (persistente e temporanea). */
-  logout(): void {
+  /**
+   * Chiude la sessione e cancella le copie locali (persistente e temporanea).
+   *
+   * In modalità Supabase Auth attende l'invalidazione della sessione di
+   * supabase-js prima di proseguire: senza questa attesa un reload immediato
+   * (es. la navigazione alla pagina di accesso) poteva rileggere il token
+   * ancora presente e rianauticare l'utente, facendo sembrare il pulsante
+   * "Esci" inefficace. La rimozione locale del token è comunque forzata come
+   * garanzia, così il logout riesce anche se la revoca sul server fallisce.
+   */
+  async logout(): Promise<void> {
+    // In modalità Supabase Auth va invalidata anche la sessione di supabase-js.
+    if (supabaseAuthEnabled) {
+      try {
+        await this.supabase.client?.auth.signOut();
+      } catch {
+        // Rete non disponibile: procediamo comunque con la pulizia locale.
+      }
+      this.clearSupabaseStoredToken();
+    }
     this.session.set(null);
     this.currentAccount.set(null);
     this.storage.removeItem(this.sessionStorageKey, 'local');
     this.storage.removeItem(this.sessionStorageKey, 'session');
+  }
+
+  /**
+   * Rimuove il token gestito da supabase-js dallo storage del browser
+   * (chiave `sb-<ref>-auth-token`). Serve da garanzia: se il reload avviene
+   * prima che il signOut sia completato, il token residuo non deve
+   * rianauticare l'utente al riavvio dell'app.
+   */
+  private clearSupabaseStoredToken(): void {
+    const projectRef = this.supabaseProjectRef();
+    if (!projectRef) {
+      return;
+    }
+    const key = `sb-${projectRef}-auth-token`;
+    this.storage.removeItem(key, 'local');
+    this.storage.removeItem(key, 'session');
   }
 
   // ==========================================================================
@@ -283,6 +474,14 @@ export class AuthService {
     if (!client) {
       this.authBackendReady.set(false);
       return false;
+    }
+
+    // In modalità Supabase Auth la tabella app_accounts non è più leggibile con
+    // la chiave anon (RLS per-utente): il backend è "pronto" quando il client è
+    // configurato e Supabase Auth è attivo.
+    if (supabaseAuthEnabled) {
+      this.authBackendReady.set(true);
+      return true;
     }
 
     const { error } = await client
@@ -321,6 +520,11 @@ export class AuthService {
 
     if (!identifier || !password) {
       return { ok: false, message: 'Inserisci credenziali e password.' };
+    }
+
+    // Modalità Supabase Auth: credenziali verificate dal server Supabase.
+    if (supabaseAuthEnabled) {
+      return this.loginWithSupabaseAuth(identifier, password, remember);
     }
 
     if (!this.isCryptoAvailable()) {
@@ -493,6 +697,12 @@ export class AuthService {
     if (password.length < 8) {
       return { ok: false, message: 'La password deve avere almeno 8 caratteri.' };
     }
+
+    // Modalità Supabase Auth: l'account viene creato lato Supabase.
+    if (supabaseAuthEnabled) {
+      return this.registerWithSupabaseAuth(companyName, email, password);
+    }
+
     if (!this.isCryptoAvailable()) {
       return { ok: false, message: CRYPTO_UNAVAILABLE_MESSAGE };
     }
@@ -547,6 +757,10 @@ export class AuthService {
    * hanno effetto anche su dispositivi già collegati.
    */
   async refreshCurrentAccount(): Promise<boolean> {
+    if (supabaseAuthEnabled) {
+      return this.refreshCurrentAccountSupabase();
+    }
+
     const session = this.session();
     const client = this.supabase.client;
 
@@ -568,7 +782,7 @@ export class AuthService {
     const row = data[0] as AppAccountRow;
 
     if (row.status !== 'attiva' || Boolean(this.checkLicense(row))) {
-      this.logout();
+      await this.logout();
       return false;
     }
 
@@ -576,7 +790,7 @@ export class AuthService {
     // così la sospensione decisa dal titolare ha effetto subito.
     const staffValid = await this.checkStaffStillActive(session.staffId);
     if (!staffValid) {
-      this.logout();
+      await this.logout();
       return false;
     }
 
@@ -609,6 +823,232 @@ export class AuthService {
     }
 
     return (data[0] as { status: AppAccountStatus }).status === 'attiva';
+  }
+
+  // ==========================================================================
+  // Modalità Supabase Auth (attiva solo con supabaseAuthEnabled = true)
+  // ==========================================================================
+
+  /**
+   * Email sintetica usata per gli accessi staff in modalità Supabase Auth:
+   * Supabase richiede sempre un'email, ma lo staff accede con lo username.
+   */
+  private staffAuthEmail(username: string): string {
+    return `${username.trim().toLowerCase()}@staff.local`;
+  }
+
+  /** Dati account (per la topbar) ricavati dalla sola sessione. */
+  private accountFromSession(session: AuthSession): AppAccountRecord {
+    return {
+      id: session.accountId,
+      companyName: session.companyName,
+      email: session.email,
+      role: session.role,
+      status: 'attiva',
+      licenseExpiresAt: session.licenseExpiresAt ?? null,
+      licenseNotes: null,
+      createdAt: '',
+      lastLoginAt: null,
+      loginCount: 0,
+    };
+  }
+
+  /**
+   * Costruisce la sessione applicativa dai claim del JWT.
+   * Tenant e ruoli arrivano dall'Access Token Hook (app_metadata), quindi non
+   * serve leggere app_accounts (in RLS visibile solo alla propria riga).
+   */
+  private sessionFromSupabaseUser(user: User): AuthSession | null {
+    const meta = (user.app_metadata ?? {}) as Record<string, unknown>;
+    const readString = (key: string): string | undefined => {
+      const value = meta[key];
+      return typeof value === 'string' && value ? value : undefined;
+    };
+
+    const tenantId = readString('tenant_id') ?? user.id;
+    if (!tenantId) {
+      return null;
+    }
+
+    return {
+      accountId: tenantId,
+      companyName: readString('company_name') ?? '',
+      email: user.email ?? '',
+      role: (readString('app_role') as AppAccountRole | undefined) ?? 'azienda',
+      staffRole: (readString('staff_role') as AppStaffRole | undefined) ?? 'titolare',
+      staffId: readString('staff_id'),
+      displayName: readString('display_name'),
+      licenseExpiresAt: readString('license_expires_at') ?? null,
+      issuedAt: Date.now(),
+    };
+  }
+
+  /** Messaggio di blocco se l'utente risulta sospeso/eliminato o con licenza scaduta. */
+  private supabaseStatusBlock(user: User): string | null {
+    const meta = (user.app_metadata ?? {}) as Record<string, unknown>;
+    const status = typeof meta['status'] === 'string' ? (meta['status'] as string) : 'attiva';
+
+    if (status === 'eliminata') {
+      return 'Questo account è stato eliminato.';
+    }
+    if (status === 'sospesa') {
+      return "Account sospeso. Contatta l'amministratore del gestionale.";
+    }
+
+    const license = typeof meta['license_expires_at'] === 'string' ? (meta['license_expires_at'] as string) : '';
+    if (license) {
+      const expiresAt = new Date(license);
+      if (!Number.isNaN(expiresAt.getTime()) && expiresAt.getTime() < Date.now()) {
+        const label = new Intl.DateTimeFormat('it-IT', {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        }).format(expiresAt);
+        return `Licenza scaduta il ${label}. Contatta l'amministratore del gestionale.`;
+      }
+    }
+
+    return null;
+  }
+
+  /** Login tramite Supabase Auth: titolare con email, staff con email sintetica. */
+  private async loginWithSupabaseAuth(
+    identifier: string,
+    password: string,
+    remember: boolean,
+  ): Promise<AuthResult> {
+    const client = this.supabase.client;
+    if (!client) {
+      return { ok: false, message: 'Supabase non configurato: impossibile verificare le credenziali.' };
+    }
+
+    const email = identifier.includes('@') ? identifier : this.staffAuthEmail(identifier);
+
+    // La scelta "Rimani connesso" determina dove supabase-js salva il token.
+    setAuthSessionPersistence(remember);
+    const { data, error } = await client.auth.signInWithPassword({ email, password });
+
+    if (error || !data.user) {
+      return { ok: false, message: 'Credenziali non valide.' };
+    }
+
+    const blocked = this.supabaseStatusBlock(data.user);
+    if (blocked) {
+      await client.auth.signOut();
+      return { ok: false, message: blocked };
+    }
+
+    const session = this.sessionFromSupabaseUser(data.user);
+    if (!session) {
+      await client.auth.signOut();
+      return { ok: false, message: "Profilo non collegato a un'azienda." };
+    }
+
+    this.session.set(session);
+    if (!session.staffId) {
+      this.currentAccount.set(this.accountFromSession(session));
+      // Ultimo accesso aggiornato solo per il titolare (RLS: update della propria riga).
+      void this.touchLoginById(session.accountId);
+    }
+
+    return { ok: true, account: this.accountFromSession(session) };
+  }
+
+  /** Registrazione tramite Supabase Auth + creazione della riga anagrafica. */
+  private async registerWithSupabaseAuth(
+    companyName: string,
+    email: string,
+    password: string,
+  ): Promise<AuthResult> {
+    const client = this.supabase.client;
+    if (!client) {
+      return { ok: false, message: 'Supabase non configurato: registrazione non disponibile.' };
+    }
+
+    const { data, error } = await client.auth.signUp({ email, password });
+    if (error || !data.user) {
+      return { ok: false, message: error?.message || 'Registrazione non riuscita.' };
+    }
+
+    // La riga anagrafica usa lo stesso id dell'utente auth: diventa il tenant_id.
+    const { error: insertError } = await client
+      .from(supabaseConfig.tables.accounts)
+      .insert({
+        id: data.user.id,
+        company_name: companyName,
+        email,
+        role: 'azienda',
+        status: 'attiva',
+      });
+
+    if (insertError) {
+      return { ok: false, message: this.describeBackendError(insertError) };
+    }
+
+    // Rigenera il token: l'Access Token Hook ora trova la riga e inserisce il tenant.
+    let user = data.user;
+    const refreshed = await client.auth.refreshSession();
+    if (refreshed.data.session?.user) {
+      user = refreshed.data.session.user;
+    }
+
+    const session = this.sessionFromSupabaseUser(user);
+    if (session) {
+      this.session.set(session);
+      this.currentAccount.set(this.accountFromSession(session));
+    }
+
+    return { ok: true, account: session ? this.accountFromSession(session) : undefined };
+  }
+
+  /** Verifica sospensione/licenza in modalità Supabase Auth. */
+  private async refreshCurrentAccountSupabase(): Promise<boolean> {
+    const client = this.supabase.client;
+    if (!client) {
+      return true;
+    }
+
+    let user = (await client.auth.getSession()).data.session?.user ?? null;
+
+    // Forza l'emissione di un nuovo token per rileggere i claim aggiornati
+    // (lo stato di sospensione è deciso dal super admin).
+    const refreshed = await client.auth.refreshSession();
+    if (refreshed.data.session?.user) {
+      user = refreshed.data.session.user;
+    }
+
+    if (!user) {
+      // Nessuna sessione valida: se non eravamo collegati non facciamo nulla.
+      if (!this.session()) {
+        return true;
+      }
+      await this.logout();
+      return false;
+    }
+
+    if (this.supabaseStatusBlock(user)) {
+      await this.logout();
+      return false;
+    }
+
+    const session = this.sessionFromSupabaseUser(user);
+    if (session) {
+      this.session.set(session);
+    }
+    return true;
+  }
+
+  /** Aggiorna l'ultimo accesso dell'account (solo per la modalità Supabase Auth). */
+  private async touchLoginById(accountId: string): Promise<void> {
+    const client = this.supabase.client;
+    if (!client) {
+      return;
+    }
+
+    await client
+      .from(supabaseConfig.tables.accounts)
+      .update({ last_login_at: new Date().toISOString() })
+      .eq('id', accountId);
   }
 
   // ==========================================================================
@@ -736,6 +1176,12 @@ export class AuthService {
 
   /** Crea un accesso gestionale per un dipendente (username + password). */
   async createStaffAccount(payload: StaffAccountPayload): Promise<AuthResult> {
+    // Modalità Supabase Auth: l'utente auth (email sintetica) e le righe
+    // collegate vengono creati da una funzione SQL con privilegi elevati.
+    if (supabaseAuthEnabled) {
+      return this.createStaffAccountSupabase(payload);
+    }
+
     const client = this.supabase.client;
     const tenant = this.tenantId();
 
@@ -807,11 +1253,68 @@ export class AuthService {
     return { ok: true };
   }
 
+  /** Crea l'accesso staff in modalità Supabase Auth tramite RPC dedicata. */
+  private async createStaffAccountSupabase(payload: StaffAccountPayload): Promise<AuthResult> {
+    const client = this.supabase.client;
+
+    if (!client || !this.tenantId()) {
+      return { ok: false, message: 'Supabase non configurato.' };
+    }
+
+    const username = payload.username.trim().toLowerCase();
+    const displayName = payload.displayName?.trim() || username;
+    const role: AppStaffRole = payload.role ?? 'operativo';
+
+    const usernameError = this.validateUsername(username);
+    if (usernameError) {
+      return { ok: false, message: usernameError };
+    }
+    if (payload.password.length < 8) {
+      return { ok: false, message: 'La password deve avere almeno 8 caratteri.' };
+    }
+
+    const { error } = await client.rpc('app_create_staff_account', {
+      p_username: username,
+      p_password: payload.password,
+      p_display_name: displayName,
+      p_role: role,
+    });
+
+    if (error) {
+      if (error.code === '23505') {
+        return { ok: false, message: 'Username già in uso: scegline un altro.' };
+      }
+      return { ok: false, message: error.message || 'Creazione accesso non riuscita.' };
+    }
+
+    return { ok: true };
+  }
+
   /** Reimposta la password di un accesso staff. */
   async setStaffPassword(staffId: string, password: string): Promise<AuthResult> {
     if (password.length < 8) {
       return { ok: false, message: 'La password deve avere almeno 8 caratteri.' };
     }
+
+    // Modalità Supabase Auth: la password è gestita da Supabase Auth, quindi va
+    // aggiornata sull'utente auth collegato tramite RPC dedicata.
+    if (supabaseAuthEnabled) {
+      const client = this.supabase.client;
+      if (!client) {
+        return { ok: false, message: 'Supabase non configurato.' };
+      }
+
+      const { error } = await client.rpc('app_set_staff_password', {
+        p_staff_id: staffId,
+        p_password: password,
+      });
+
+      if (error) {
+        return { ok: false, message: error.message || 'Aggiornamento password non riuscito.' };
+      }
+      return { ok: true };
+    }
+
     if (!this.isCryptoAvailable()) {
       return { ok: false, message: CRYPTO_UNAVAILABLE_MESSAGE };
     }

@@ -1,39 +1,6 @@
-// Mappa centralizzata dei breakpoint responsive
-// Utilizzo: @include respond-to(md) { ... } per @media (min-width: 768px)
-$breakpoints: (
-  xs: 480px,
-  sm: 640px,
-  md: 768px,
-  lg: 1024px,
-  xl: 1280px,
-  2xl: 1440px,
-);
-
-// Mixin responsive: min-width mobile-first
-@mixin respond-to($bp) {
-  @if map-has-key($breakpoints, $bp) {
-    @media (min-width: map-get($breakpoints, $bp)) {
-      @content;
-    }
-  }
-
-  @else {
-    @warn "Breakpoint '#{$bp}' non trovato in $breakpoints.";
-  }
-}
-
-// Mixin responsive: max-width (fino a)
-@mixin respond-to-max($bp) {
-  @if map-has-key($breakpoints, $bp) {
-    @media (max-width: calc(map-get($breakpoints, $bp) - 0.02px)) {
-      @content;
-    }
-  }
-
-  @else {
-    @warn "Breakpoint '#{$bp}' non trovato in $breakpoints.";
-  }
-}
+// Breakpoint e mixin responsive condivisi: definiti in `src/_responsive.scss`
+// (sorgente unico) così possono essere usati anche dagli stili dei componenti.
+@use 'responsive' as *;
 
 :root {
   font-family:
@@ -43,7 +10,10 @@ $breakpoints: (
     BlinkMacSystemFont,
     'Segoe UI',
     sans-serif;
-  font-size: 15px;
+  // Base tipografica a 16px (standard web): era 15px, che rendeva tutto il
+  // testo del gestionale ~6% più piccolo del dovuto. Con 16px i token rem
+  // (0.75rem = 12px, 1rem = 16px) corrispondono ai valori attesi.
+  font-size: 16px;
   line-height: 1.55;
 
   // Layer Z-index centralizzati (ISS-20): evita magic numbers sparsi nel codice
@@ -143,6 +113,20 @@ $breakpoints: (
   --action-bg: var(--accent);
   --action-hover-bg: var(--accent-strong);
   --action-text: var(--on-accent);
+
+  // ─── Alias di compatibilità (Design System) ───
+  // Nomi storici usati dalle schermate meno recenti: alcuni erano rimasti
+  // SENZA definizione, rendendo invalide le dichiarazioni che li usavano.
+  // Qui li agganciamo ai token del Design System (unico punto di verità).
+  --primary: var(--accent);
+  --text: var(--text-primary);
+  --text-main: var(--text-primary);
+  --field-bg: var(--input-bg);
+  --field-border: var(--input-border);
+  --bg-soft: var(--surface-3);
+  --surface-lighter: var(--surface-2);
+  --panel-border-strong: var(--border-strong);
+  --success-text: var(--success);
 
   // Stati semantici base (light override vs tonalità più forti [data-theme='light'])
   --success: #22c55e;
@@ -674,7 +658,7 @@ a {
   justify-content: center;
   padding: 0.26rem 0.58rem;
   border-radius: var(--radius-full);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 700;
   line-height: 1;
   white-space: nowrap;
@@ -800,8 +784,8 @@ a {
       min-height: var(--control-h-sm);
     }
 
-    .pos-sales-option,
-    .pos-payment-summary-card {
+    /* Il tile attivo del catalogo resta a tinta accent (selezione = blu) */
+    .pos-sales-option {
       background: var(--surface-2);
       color: var(--text-primary);
       border-color: var(--border-subtle);
@@ -809,29 +793,19 @@ a {
     }
 
     .pos-sales-option small,
-    .pos-sales-option-kicker,
-    .pos-payment-summary-card>span {
+    .pos-sales-option-kicker {
       color: var(--text-muted);
     }
 
-    .pos-sales-option.active,
-    .pos-payment-summary-card-primary {
+    .pos-sales-option.active {
       background: var(--accent-chip-bg);
       border-color: var(--accent);
       color: var(--accent-chip-text);
     }
 
-    .pos-payment-summary-card.is-success {
-      background: var(--success-bg);
-      border-color: var(--success-border);
-      color: var(--success);
-    }
-
-    .pos-payment-summary-card.is-danger {
-      background: var(--danger-bg);
-      border-color: var(--danger-border);
-      color: var(--danger);
-    }
+    /* Le card del riepilogo pagamento (.pos-payment-summary-card*) sono definite
+       in section-page.scss: qui non si duplicano più. Era questa duplicazione a
+       imporre la tinta accent alla card "Da incassare". */
 
     .pos-panel-kicker--blue {
       background: var(--accent-chip-bg);
@@ -867,6 +841,14 @@ a {
       box-shadow: var(--shadow-card);
     }
 
+    /* Colonna denaro neutra come l'altra: il verde resta solo sui totali.
+       (Prima l'intero pannello era tinto di verde + bordo verde: troppo
+       rumore visivo; un'unica carta chiara è più pulita e leggibile.) */
+    .pos-receipt {
+      background: var(--surface-2);
+      border: 1px solid var(--border-subtle);
+    }
+
     .pos-panel--payment:not(.is-paid) {
       color: var(--text-secondary);
     }
@@ -875,9 +857,11 @@ a {
       color: var(--text-primary);
     }
 
+    /* Striscia decorativa colorata in testata alle colonne: disattivata, era
+       solo rumore. Il colore informa già dove serve (selezione/denaro/errore). */
     .pos-main::after,
     .pos-receipt:not(.is-paid)::after {
-      background: var(--accent);
+      background: transparent;
     }
 
     .pos-connection-pill {
@@ -899,27 +883,71 @@ a {
     height: calc(100dvh - 4.8rem);
     min-height: 0;
 
+    .pos-topbar {
+      padding: 0.3rem 0.5rem;
+    }
+
     .pos-topbar-grid {
-      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1fr);
+      /* Ordine schede: guida · cliente · operatore · stato cassa.
+         Le proporzioni seguono lo stesso ordine visivo. */
+      grid-template-columns:
+        minmax(0, 1.15fr) minmax(0, 1.35fr) minmax(0, 0.85fr) minmax(0, 1fr);
+      gap: 0.35rem;
+    }
+
+    .pos-topbar-card {
+      gap: 0.24rem;
+      padding: 0.42rem 0.54rem;
+    }
+
+    .pos-topbar-sub {
+      display: none;
+    }
+
+    .pos-flow-stepper {
+      margin-top: 0.2rem;
+    }
+
+    .pos-topbar-kpis-pos {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.24rem;
+    }
+
+    .pos-topbar-kpi {
+      min-width: 0;
+      padding: 0.3rem 0.4rem;
+    }
+
+    .pos-topbar-actions-pos {
+      margin-top: 0.1rem;
     }
 
     .pos-topbar-card-customer {
-      grid-column: 1 / -1;
-      grid-template-columns: minmax(13rem, 0.75fr) minmax(16rem, 1fr) minmax(20rem, 1.25fr);
+      grid-column: auto;
+      /* Nome cliente e barra di ricerca sulla prima riga; i pulsanti di tipo
+         cliente (passaggio/storico/attesa/nuovo) occupano la riga sotto. */
+      grid-template-columns: minmax(0, 1fr) minmax(11rem, 1.05fr);
       align-items: center;
+      column-gap: 0.45rem;
+      row-gap: 0.28rem;
     }
 
     .pos-topbar-customer-inline {
+      grid-column: 1;
+      grid-row: 1;
+      min-width: 0;
+    }
+
+    .pos-topbar-search-shell {
+      grid-column: 2;
+      grid-row: 1;
       min-width: 0;
     }
 
     .pos-customer-toolbar-inline {
-      justify-content: flex-end;
-    }
-
-    .ep-cash-feed-list-inline {
-      max-height: 5.2rem;
-      overflow-y: auto;
+      grid-column: 1 / -1;
+      grid-row: 2;
+      justify-content: flex-start;
     }
   }
 }

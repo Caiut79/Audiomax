@@ -1,4 +1,4 @@
-import { computed, effect, inject, Injectable, signal } from '@angular/core';
+import { computed, effect, inject, Injectable, OnDestroy, signal, WritableSignal } from '@angular/core';
 
 import {
   AppointmentRecord,
@@ -46,6 +46,9 @@ import {
   PortalCommunicationRecord,
   PortalCommunicationLine,
   PortalSettings,
+  StoreDayOpeningHours,
+  StoreOpeningHours,
+  StoreWeekdayKey,
   generatePortaleDipendentiCode,
   createClientPrivacyProfile,
   createEmptyAudiomaxState,
@@ -53,7 +56,7 @@ import {
 } from './crm-runtime-data';
 import { AuthService, SUPER_ADMIN_TENANT_ID } from './auth.service';
 import { BrowserStorageService } from './browser-storage.service';
-import { supabaseConfig } from './supabase.config';
+import { lanSyncToken, portalRpcEnabled, supabaseConfig } from './supabase.config';
 import { SupabaseService } from './supabase.service';
 
 interface ClientRow {
@@ -301,16 +304,110 @@ interface IndexedGlobalSearchResult extends GlobalSearchResult {
   searchIndex: string;
 }
 
+/**
+ * Riga già "mappata" (nomi colonna DB in snake_case) per le collezioni estese:
+ * il payload dell'upsert coincide con la riga inviata a Supabase.
+ */
+type ExtendedRemoteRow = { id: string } & Record<string, unknown>;
+
+/** Tipi delle entità sincronizzabili con Supabase (usati dalla coda di sync). */
+type RemoteSyncKind =
+  | 'client'
+  | 'quote'
+  | 'appointment'
+  | 'inventory'
+  | 'cash-product'
+  | 'cash-transaction'
+  | 'cash-shift'
+  | 'ticket'
+  | 'cash-operator'
+  | 'warehouse-ddt'
+  | 'pending-service'
+  | 'warehouse-order'
+  | 'portal-communication'
+  // ===== Collezioni "estese" (sync a diff, vedi extendedSyncCollections) =====
+  | 'inventory-lot'
+  | 'inventory-movement'
+  | 'inventory-position'
+  | 'inventory-purchase'
+  | 'inventory-adjustment'
+  | 'inventory-audit'
+  | 'expense-category'
+  | 'expense-supplier'
+  | 'expense-payment-method'
+  | 'expense'
+  | 'expense-installment'
+  | 'expense-notification'
+  | 'expense-audit'
+  | 'payment-provider'
+  | 'employee-leave'
+  | 'employee-attendance'
+  | 'store-extra-opening'
+  | 'store-bulk-closure'
+  | 'service-category';
+
+type RemoteSyncPayload =
+  | ClientRecord
+  | QuoteRecord
+  | AppointmentRecord
+  | InventoryItemRecord
+  | CashRegisterProductRecord
+  | CashTransactionRecord
+  | CashShiftRecord
+  | ServiceTicketRecord
+  | CashOperatorRecord
+  | WarehouseDdtRecord
+  | PendingServiceRecord
+  | WarehouseOrderRecord
+  | PortalCommunicationRecord
+  | ExtendedRemoteRow;
+
+/** Voce della coda di sync: upsert oppure delete per una specifica entità. */
+type RemoteSyncUpsert = { kind: RemoteSyncKind; payload: RemoteSyncPayload };
+type RemoteSyncDelete = { kind: RemoteSyncKind; id: string };
+
+/**
+ * Collezione sincronizzata con Supabase riga-per-riga tramite DIFF.
+ * Le collezioni estese non hanno un enqueue esplicito nei punti di modifica:
+ * ad ogni finestra di debounce confrontiamo lo stato attuale con l'ultima
+ * fotografia inviata e accodiamo solo i record nuovi/modificati/cancellati.
+ */
+interface ExtendedSyncCollection {
+  kind: RemoteSyncKind;
+  /** Nome della tabella Supabase (da `supabaseConfig.tables`). */
+  table: string;
+  /** Chiave di `remoteSyncEnabled`: permette di disattivare la tabella da config. */
+  enabledKey: keyof typeof supabaseConfig.remoteSyncEnabled;
+  /** Legge la collezione corrente dai signal. */
+  read: () => { id: string }[];
+  /** Sostituisce la collezione (usato dal merge con lo stato remoto). */
+  write: (records: { id: string }[]) => void;
+  /**
+   * Mappa TS→colonna DB per i campi il cui nome NON è la semplice conversione
+   * camelCase→snake_case (es. tabelle spese con nomi italiani).
+   */
+  toColumn?: Record<string, string>;
+}
+
 @Injectable({
   providedIn: 'root',
 })
-export class AudiomaxDataService {
+export class AudiomaxDataService implements OnDestroy {
   private readonly supabase = inject(SupabaseService);
   private readonly auth = inject(AuthService);
   private readonly storage = inject(BrowserStorageService);
   /** Chiave storica di localStorage: usata dal portale dipendente e come prefisso per le aziende. */
   private readonly legacyStorageKey = 'audiomax-crm-state';
   private readonly localPersistDelayMs = 180;
+  /**
+   * ===== Portale Dipendenti via RPC (dietro flag portalRpcEnabled) =====
+   * Token della sessione server-side dell'operatore + id operatore associato.
+   * Con portalRpcEnabled = false restano SEMPRE null e nulla cambia.
+   */
+  private portalRpcToken: string | null = null;
+  private portalRpcOperatorId: string | null = null;
+  /** Chiave localStorage del token di sessione RPC del portale. */
+  private readonly epPortalRpcTokenKey = 'audiomax.ep.rpctoken';
   /**
    * Stato di partenza dei signal.
    * - super admin (e fallback senza sessione, es. portale dipendente o account
@@ -343,9 +440,30 @@ export class AudiomaxDataService {
     return `${this.legacyStorageKey}:${tenant}`;
   }
   private localPersistTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingPersistedState: string | null = null;
   private lastPersistedState = '';
   private remoteRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  /** True mentre un refresh remoto periodico è in corso (evita richieste sovrapposte). */
+  private remoteRefreshInFlight = false;
+
+  // ===== Coda di sync remoto: deduplica per id per evitare upsert concorrenti =====
+  /** Upsert in attesa, indicizzati per `kind:id` (l'ultimo payload vince). */
+  private readonly pendingRemoteUpserts = new Map<string, RemoteSyncUpsert>();
+  /** Delete in attesa, indicizzate per `kind:id`. */
+  private readonly pendingRemoteDeletes = new Map<string, RemoteSyncDelete>();
+  /** Handle del flush differito (coalescing delle scritture ravvicinate). */
+  private remoteSyncFlushHandle: ReturnType<typeof setTimeout> | null = null;
+  /** True mentre un ciclo di flush è in esecuzione (evita flush concorrenti). */
+  private remoteSyncRunning = false;
+  // ===== Risoluzione conflitti (aggiornamenti locali non ancora risaliti) =====
+  // Chiavi `kind:id` delle scritture locali ancora in coda. Durante il merge con
+  // lo stato remoto queste vince la versione LOCALE, così una modifica fatta
+  // mentre `loadRemoteState()` è in corso non viene sovrascritta da una risposta
+  // remota "vecchia" (il record verrà comunque rispedito al termine del flush).
+  private readonly pendingLocalUpsertKeys = new Set<string>();
+  // Chiavi `kind:id` delle cancellazioni locali ancora in coda: se il remoto
+  // restituisce ancora la riga, va scartata (altrimenti "risuscita" localmente).
+  private readonly pendingLocalDeleteKeys = new Set<string>();
+
   /** Flag che indica se una push al server LAN è in corso (evita richieste concorrenti) */
   private isPushing = false;
   /** Ultimo stato serializzato in attesa di essere pushato (sostituito dal più recente) */
@@ -436,6 +554,8 @@ export class AudiomaxDataService {
   readonly isRemoteLoaded = signal(false);
   // ===== NUOVI Task 1: negozio chiusure settimanali, aperture straordinarie, chiusure collettive =====
   readonly storeClosingDaysWeekly = signal<Record<'lun' | 'mar' | 'mer' | 'gio' | 'ven' | 'sab' | 'dom', boolean>>(this.bootState.storeClosingDaysWeekly);
+  // Orari di apertura/chiusura per giorno (mattina + pomeriggio) — solo informativi
+  readonly storeOpeningHours = signal<StoreOpeningHours>(this.bootState.storeOpeningHours);
   readonly storeExtraOpeningDates = signal<Array<{ id: string; date: string; note?: string }>>(this.bootState.storeExtraOpeningDates);
   readonly storeBulkClosures = signal<Array<{ id: string; startDate: string; endDate: string; reason: string }>>(this.bootState.storeBulkClosures);
   // ===== Portale Dipendenti v1: nuove collection =====
@@ -542,7 +662,10 @@ export class AudiomaxDataService {
       .slice(0, 12),
   );
   readonly expenseTotalCurrentMonth = computed(() => {
-    const month = new Date().toISOString().slice(0, 7);
+    // Mese corrente in ora LOCALE: `toISOString()` restituisce UTC e, a cavallo
+    // di fine/inizio mese, sposterebbe le spese di un giorno falsando il totale.
+    const now = new Date();
+    const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
     return this.expenseRecords()
       .filter((record) => record.expenseDate.startsWith(month))
@@ -566,8 +689,14 @@ export class AudiomaxDataService {
   readonly loyalClients = computed(() =>
     this.clients()
       .map((client) => {
+        // Confronto robusto per nome: ignora maiuscole/minuscole e spazi extra.
+        // In cassa il nome cliente è testo libero, quindi può non combaciare
+        // carattere per carattere con l'anagrafica.
+        const clientName = client.name.trim().toLowerCase();
         const transactions = this.cashTransactions().filter(
-          (transaction) => transaction.customerName === client.name && transaction.status === 'pagato',
+          (transaction) =>
+            transaction.status === 'pagato' &&
+            transaction.customerName.trim().toLowerCase() === clientName,
         );
         const totalSpent = transactions.reduce((sum, transaction) => sum + transaction.total, 0);
 
@@ -700,8 +829,15 @@ export class AudiomaxDataService {
   constructor() {
     this.loadLocalState();
 
+    // Recupera l'eventuale token di sessione RPC del portale (solo se il flag è attivo).
+    this.loadStoredPortalRpcToken();
+
     effect(() => {
-      this.scheduleLocalPersist(this.serializeSnapshot());
+      // Legge lo stato per tracciare le dipendenze dei signal, MA rimanda la
+      // serializzazione (JSON.stringify) al debounce: così non paghiamo il costo
+      // su ogni singolo cambiamento, ma una sola volta per finestra di debounce.
+      this.snapshot();
+      this.scheduleLocalPersist();
     });
 
     // Carica lo stato condiviso dal server LAN (per sincronizzare PC ↔ telefono).
@@ -714,25 +850,212 @@ export class AudiomaxDataService {
       });
 
     if (this.supabase.isConfigured) {
-      void this.loadRemoteState().catch((err) => {
-        // ===== ISS-05: catturo errori loadRemoteState per non perdere visibilità di errori Supabase (rete offline, RLS, vincoli) =====
-        console.error('[AudiomaxDataService] loadRemoteState fallito:', err);
-        this.supabase.connectionState.set('error');
-      });
+      // Portale in modalità RPC SENZA token salvato: non scaricare l'intero
+      // database e non avviare il timer. Il bootstrap avverrà dopo il login.
+      const portalRpcWithoutSession =
+        portalRpcEnabled && this.isEpPortalContext && !this.portalRpcToken;
 
-      // Quando il consenso viene confermato da un altro dispositivo (es. iPhone),
-      // il gestionale desktop deve recepire il nuovo stato senza refresh manuale.
-      if (typeof window !== 'undefined' && !this.remoteRefreshTimer) {
-        this.remoteRefreshTimer = window.setInterval(() => {
-          if (document.visibilityState !== 'visible') {
-            return;
-          }
-          void this.loadRemoteState().catch((err) => {
-            console.error('[AudiomaxDataService] refresh remoto fallito:', err);
-          });
-        }, 12000);
+      if (!portalRpcWithoutSession) {
+        // Con un token RPC salvato, loadRemoteState() delega al bootstrap RPC
+        // (solo dati dell'azienda dell'operatore).
+        void this.loadRemoteState().catch((err) => {
+          // ===== ISS-05: catturo errori loadRemoteState per non perdere visibilità di errori Supabase (rete offline, RLS, vincoli) =====
+          console.error('[AudiomaxDataService] loadRemoteState fallito:', err);
+          this.supabase.connectionState.set('error');
+        });
+
+        // Quando il consenso viene confermato da un altro dispositivo (es. iPhone),
+        // il gestionale desktop deve recepire il nuovo stato senza refresh manuale.
+        if (typeof window !== 'undefined' && !this.remoteRefreshTimer) {
+          this.remoteRefreshTimer = window.setInterval(() => {
+            if (document.visibilityState !== 'visible') {
+              return;
+            }
+            // Se il giro precedente non è ancora terminato (rete lenta o molte righe),
+            // salta questo ciclo: evita richieste sovrapposte che rallentano l'app.
+            if (this.remoteRefreshInFlight) {
+              return;
+            }
+            this.remoteRefreshInFlight = true;
+            void this.loadRemoteState({ quiet: true })
+              .catch((err) => {
+                console.error('[AudiomaxDataService] refresh remoto fallito:', err);
+              })
+              .finally(() => {
+                this.remoteRefreshInFlight = false;
+              });
+          }, 12000);
+        }
       }
     }
+  }
+
+  /**
+   * Al destroy del servizio fermiamo il timer di refresh remoto.
+   * In produzione il servizio vive quanto l'app, ma nei test e durante
+   * l'hot-reload un interval ancora attivo resterebbe in esecuzione e
+   * continuerebbe a chiamare la rete a vuoto.
+   */
+  ngOnDestroy(): void {
+    if (this.remoteRefreshTimer !== null) {
+      clearInterval(this.remoteRefreshTimer);
+      this.remoteRefreshTimer = null;
+    }
+  }
+
+  // ============================================================
+  // ===== PORTALE DIPENDENTI: sessione RPC (dietro portalRpcEnabled) =====
+  // ============================================================
+
+  /**
+   * Secondi residui di blocco del login portale (rate limiting lato server).
+   * Valorizzato quando `ep_portal_login` risponde con 'locked' dopo troppi
+   * tentativi falliti; `null` = nessun blocco attivo. Usato dalla UI per
+   * mostrare un messaggio dedicato.
+   */
+  readonly epLoginLockSeconds = signal<number | null>(null);
+
+  /** True se il portale usa la modalità RPC (flag attivo e token di sessione presente). */
+  epPortalRpcActive(): boolean {
+    return portalRpcEnabled && !!this.portalRpcToken;
+  }
+
+  /** True se la route corrente è quella del Portale Dipendenti. */
+  private isPortalRoute(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      !!window.location?.pathname?.includes('portale-dipendenti')
+    );
+  }
+
+  /** True se siamo nel contesto del Portale Dipendenti (route portale e nessuna sessione CRM). */
+  private get isEpPortalContext(): boolean {
+    return this.isPortalRoute() && !this.auth.session();
+  }
+
+  /** Salva il token di sessione RPC del portale (token + operatore + scadenza). */
+  setEpPortalRpcSession(token: string, expiresAt: string, operatorId?: string | null): void {
+    this.portalRpcToken = token || null;
+    this.portalRpcOperatorId = operatorId ?? null;
+    try {
+      this.storage.setItem(
+        this.epPortalRpcTokenKey,
+        JSON.stringify({ token, expiresAt, operatorId: this.portalRpcOperatorId }),
+      );
+    } catch {
+      // Lo storage non è indispensabile: la sessione resta valida in memoria.
+    }
+  }
+
+  /** Cancella la sessione RPC del portale (logout o sessione non valida). */
+  clearEpPortalRpcSession(): void {
+    this.portalRpcToken = null;
+    this.portalRpcOperatorId = null;
+    try {
+      this.storage.removeItem(this.epPortalRpcTokenKey);
+    } catch {
+      // Ignora errori di storage.
+    }
+  }
+
+  /** Legge il token RPC salvato (solo se il flag è attivo). */
+  private loadStoredPortalRpcToken(): void {
+    if (!portalRpcEnabled) {
+      return;
+    }
+    try {
+      const parsed = this.storage.getJson<{ token?: string; operatorId?: string | null }>(
+        this.epPortalRpcTokenKey,
+      );
+      this.portalRpcToken = parsed?.token ?? null;
+      this.portalRpcOperatorId = parsed?.operatorId ?? null;
+    } catch {
+      this.portalRpcToken = null;
+      this.portalRpcOperatorId = null;
+    }
+  }
+
+  /**
+   * Traduce il "kind" di sincronizzazione nell'entità RPC consentita.
+   * Ritorna null per i kind non usati dal portale (nessuna traduzione RPC).
+   */
+  private epRpcEntityForKind(kind: RemoteSyncKind): string | null {
+    switch (kind) {
+      case 'inventory':
+        return 'inventory_item';
+      case 'warehouse-ddt':
+        return 'ddt';
+      case 'pending-service':
+        return 'pending_service';
+      case 'warehouse-order':
+        return 'warehouse_order';
+      case 'portal-communication':
+        return 'portal_communication';
+      case 'quote':
+        return 'quote';
+      case 'appointment':
+        return 'appointment';
+      default:
+        return null;
+    }
+  }
+
+  /** Converte il record nel payload riga (mapper toXxxRow) per la scrittura RPC. */
+  private epRpcRowForKind(kind: RemoteSyncKind, payload: RemoteSyncPayload): Record<string, unknown> {
+    switch (kind) {
+      case 'inventory':
+        return this.toInventoryItemRow(payload as InventoryItemRecord) as unknown as Record<string, unknown>;
+      case 'warehouse-ddt':
+        return this.toWarehouseDdtRow(payload as WarehouseDdtRecord);
+      case 'pending-service':
+        return this.toPendingServiceRow(payload as PendingServiceRecord);
+      case 'warehouse-order':
+        return this.toWarehouseOrderRow(payload as WarehouseOrderRecord);
+      case 'portal-communication':
+        return this.toPortalCommunicationRow(payload as PortalCommunicationRecord) as unknown as Record<string, unknown>;
+      case 'quote':
+        return this.toQuoteRow(payload as QuoteRecord) as unknown as Record<string, unknown>;
+      case 'appointment':
+        return this.toAppointmentRow(payload as AppointmentRecord) as unknown as Record<string, unknown>;
+      default:
+        return {};
+    }
+  }
+
+  /**
+   * Scrittura RPC del portale (`ep_portal_write`): upsert o delete validati lato server.
+   * Aggiorna connectionState in base all'esito.
+   */
+  private async epPortalRpcWrite(
+    entity: string,
+    op: 'upsert' | 'delete',
+    row: Record<string, unknown>,
+    id?: string,
+  ): Promise<void> {
+    const client = this.supabase.client;
+    if (!client || !this.portalRpcToken) {
+      return;
+    }
+
+    this.supabase.connectionState.set('syncing');
+
+    const { data, error } = await client.rpc('ep_portal_write', {
+      p_token: this.portalRpcToken,
+      p_entity: entity,
+      p_op: op,
+      p_row: row ?? {},
+      p_id: id ?? (row?.['id'] as string | undefined) ?? null,
+    });
+
+    const payload = (data ?? null) as { ok?: boolean; error?: string } | null;
+
+    if (error || !payload || payload.ok !== true) {
+      console.error('[AudiomaxDataService] ep_portal_write fallito:', error ?? payload);
+      this.supabase.connectionState.set('error');
+      return;
+    }
+
+    this.supabase.connectionState.set('connected');
   }
 
   addClient(payload: Omit<ClientRecord, 'id' | 'lastContact'>): ClientRecord {
@@ -806,6 +1129,27 @@ export class AudiomaxDataService {
 
   deleteClient(id: string): void {
     this.clients.update((items) => items.filter((item) => item.id !== id));
+
+    // Anti-orfani: gli appuntamenti collegati al cliente NON vengono cancellati
+    // (restano come storico), ma perdono il riferimento al cliente eliminato per
+    // non puntare a un id inesistente.
+    const appuntamentiCollegati = this.appointments().filter((item) => item.clientId === id);
+    if (appuntamentiCollegati.length) {
+      const aggiornati = appuntamentiCollegati.map((item) => ({ ...item, clientId: null }));
+      const perId = new Map(aggiornati.map((item) => [item.id, item]));
+      this.appointments.update((items) => items.map((item) => perId.get(item.id) ?? item));
+      aggiornati.forEach((item) => this.queueRemoteSync('appointment', item));
+    }
+
+    // Idem per scontrini/fatture di cassa collegati al cliente.
+    const scontriniCollegati = this.cashTransactions().filter((item) => item.clientId === id);
+    if (scontriniCollegati.length) {
+      const aggiornati = scontriniCollegati.map((item) => ({ ...item, clientId: null }));
+      const perId = new Map(aggiornati.map((item) => [item.id, item]));
+      this.cashTransactions.update((items) => items.map((item) => perId.get(item.id) ?? item));
+      aggiornati.forEach((item) => this.queueRemoteSync('cash-transaction', item));
+    }
+
     this.queueRemoteDelete('client', id);
   }
 
@@ -826,6 +1170,26 @@ export class AudiomaxDataService {
 
   deleteQuote(id: string): void {
     this.quotes.update((items) => items.filter((item) => item.id !== id));
+
+    // Anti-orfani: gli appuntamenti collegati al preventivo restano ma perdono
+    // il riferimento al preventivo eliminato.
+    const appuntamentiCollegati = this.appointments().filter((item) => item.linkedQuoteId === id);
+    if (appuntamentiCollegati.length) {
+      const aggiornati = appuntamentiCollegati.map((item) => ({ ...item, linkedQuoteId: null }));
+      const perId = new Map(aggiornati.map((item) => [item.id, item]));
+      this.appointments.update((items) => items.map((item) => perId.get(item.id) ?? item));
+      aggiornati.forEach((item) => this.queueRemoteSync('appointment', item));
+    }
+
+    // Idem per scontrini/fatture di cassa collegati al preventivo.
+    const scontriniCollegati = this.cashTransactions().filter((item) => item.linkedQuoteId === id);
+    if (scontriniCollegati.length) {
+      const aggiornati = scontriniCollegati.map((item) => ({ ...item, linkedQuoteId: null }));
+      const perId = new Map(aggiornati.map((item) => [item.id, item]));
+      this.cashTransactions.update((items) => items.map((item) => perId.get(item.id) ?? item));
+      aggiornati.forEach((item) => this.queueRemoteSync('cash-transaction', item));
+    }
+
     this.queueRemoteDelete('quote', id);
   }
 
@@ -2514,6 +2878,12 @@ export class AudiomaxDataService {
     if (op.role !== 'tecnico') return false;
     if (!op.epPortalEnabled) return false;
     if (op.epPortalAccessRevokedAt) return false;
+    // Modalità RPC: il client NON riceve l'hash password, quindi non lo richiediamo.
+    // Verifichiamo solo che l'operatore sia quello della sessione server-side.
+    if (this.epPortalRpcActive()) {
+      return !!this.portalRpcOperatorId && this.portalRpcOperatorId === operatorId;
+    }
+    // Modalità storica: serve l'hash password presente.
     if (!op.epPortalPasswordHash) return false;
     return true;
   }
@@ -2528,6 +2898,15 @@ export class AudiomaxDataService {
     plainPassword: string,
   ): Promise<CashOperatorRecord | null> {
     if (!username || !plainPassword) return null;
+
+    // Reset del blocco rate-limiting: il ramo RPC lo reimposta se il server blocca.
+    this.epLoginLockSeconds.set(null);
+
+    // Modalità RPC del portale: verifica credenziali e sessione lato server.
+    if (portalRpcEnabled && this.isEpPortalContext) {
+      return this.verifyEpPortalLoginRpc(String(username).trim(), String(plainPassword));
+    }
+
     // Aspetta che il caricamento iniziale dello stato dal server LAN sia completato,
     // così le credenziali impostate dal titolare sono disponibili anche su dispositivi nuovi.
     await this.initialServerLoad;
@@ -2556,6 +2935,59 @@ export class AudiomaxDataService {
     };
     this.updateCashOperator(updated);
     return updated;
+  }
+
+  /**
+   * Login del portale in modalità RPC: verifica le credenziali lato server
+   * (`ep_portal_login`), salva il token di sessione e fa il bootstrap dei dati.
+   */
+  private async verifyEpPortalLoginRpc(
+    username: string,
+    plainPassword: string,
+  ): Promise<CashOperatorRecord | null> {
+    const client = this.supabase.client;
+    if (!client) return null;
+
+    const { data, error } = await client.rpc('ep_portal_login', {
+      p_username: username,
+      p_password: plainPassword,
+    });
+
+    const payload = (data ?? null) as {
+      ok?: boolean;
+      token?: string;
+      expires_at?: string;
+      locked?: boolean;
+      retry_after_secs?: number;
+      operator?: Record<string, unknown>;
+    } | null;
+
+    if (error || !payload || payload.ok !== true || !payload.token) {
+      // Rate limiting lato server: memorizza i secondi di blocco per la UI.
+      this.epLoginLockSeconds.set(
+        payload?.locked === true && typeof payload.retry_after_secs === 'number'
+          ? payload.retry_after_secs
+          : null,
+      );
+      return null;
+    }
+    this.epLoginLockSeconds.set(null);
+
+    // Salva la sessione e carica SOLO i dati dell'azienda dell'operatore.
+    this.setEpPortalRpcSession(
+      payload.token,
+      payload.expires_at ?? '',
+      (payload.operator?.['id'] as string | undefined) ?? null,
+    );
+    await this.loadPortalBootstrapRpc();
+
+    // Cerca l'operatore tra quelli appena caricati, altrimenti lo costruisce dalla risposta.
+    const opId = payload.operator?.['id'] as string | undefined;
+    const found = opId ? this.cashOperators().find((o) => o.id === opId) : undefined;
+    if (found) return found;
+    return payload.operator
+      ? this.mapCashOperatorRow(payload.operator as unknown as CashOperatorRow)
+      : null;
   }
 
   // ============================================================
@@ -3372,6 +3804,7 @@ export class AudiomaxDataService {
       storeClosingDaysWeekly: this.storeClosingDaysWeekly(),
       storeExtraOpeningDates: this.storeExtraOpeningDates(),
       storeBulkClosures: this.storeBulkClosures(),
+      storeOpeningHours: this.storeOpeningHours(),
     };
   }
 
@@ -3468,6 +3901,10 @@ export class AudiomaxDataService {
       this.restoreCollectionState(this.storeBulkClosures, parsedState.storeBulkClosures);
       this.restoreValueState(this.storeClosingDaysWeekly, parsedState.storeClosingDaysWeekly);
       this.storeClosingDaysWeekly.update((current) => ({ ...this.bootState.storeClosingDaysWeekly, ...(current ?? ({} as any)) }));
+      // Orari di apertura/chiusura: merge con i default per coprire gli stati salvati
+      // prima dell'introduzione del campo (o con giorni/fasce mancanti).
+      this.restoreValueState(this.storeOpeningHours, parsedState.storeOpeningHours);
+      this.storeOpeningHours.update((current) => AudiomaxDataService.mergeStoreOpeningHours(this.bootState.storeOpeningHours, current));
       this.migrateLegacyWarehouseCablingState();
       this.lastPersistedState = rawState;
     } catch {
@@ -3499,6 +3936,15 @@ export class AudiomaxDataService {
   }
 
   /**
+   * Header per il server LAN.
+   * Aggiunge il token condiviso SOLO se configurato (`lanToken`): quando è vuoto
+   * l'oggetto è vuoto e le richieste restano identiche a prima.
+   */
+  private lanHeaders(): Record<string, string> {
+    return lanSyncToken ? { 'x-audiomax-token': lanSyncToken } : {};
+  }
+
+  /**
    * Carica lo stato condiviso dal server LAN (endpoint /api/state).
    * Se il server non risponde o non ha dati, lascia invariato lo stato locale.
    * Questo permette al dipendente di vedere le credenziali create dal titolare sul PC.
@@ -3506,7 +3952,7 @@ export class AudiomaxDataService {
   private async loadFromServer(): Promise<void> {
     if (!this.isLanSyncEnabled) return;
     try {
-      const res = await fetch('/api/state', { cache: 'no-store' });
+      const res = await fetch('/api/state', { cache: 'no-store', headers: this.lanHeaders() });
       if (!res.ok) return;
       const rawState = await res.text();
       if (!rawState || rawState === '{}') return;
@@ -3540,7 +3986,7 @@ export class AudiomaxDataService {
     try {
       await fetch('/api/state', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...this.lanHeaders() },
         body: serializedState,
       });
     } catch {
@@ -3560,36 +4006,36 @@ export class AudiomaxDataService {
     return JSON.stringify(this.snapshot());
   }
 
-  private scheduleLocalPersist(serializedState: string): void {
-    if (serializedState === this.lastPersistedState || serializedState === this.pendingPersistedState) {
-      return;
-    }
-
-    this.pendingPersistedState = serializedState;
-
+  private scheduleLocalPersist(): void {
     if (this.localPersistTimer !== null) {
       clearTimeout(this.localPersistTimer);
     }
 
     this.localPersistTimer = setTimeout(() => {
-      if (!this.pendingPersistedState || this.pendingPersistedState === this.lastPersistedState) {
-        this.localPersistTimer = null;
+      this.localPersistTimer = null;
+
+      // Serializzazione "lazy": eseguita una sola volta per finestra di debounce,
+      // non a ogni singolo cambiamento di signal (ottimizzazione CPU).
+      const serializedState = this.serializeSnapshot();
+      if (serializedState === this.lastPersistedState) {
         return;
       }
 
-      const persistedState = this.pendingPersistedState;
-      const didPersist = this.storage.setItem(this.storageKey, persistedState);
+      const didPersist = this.storage.setItem(this.storageKey, serializedState);
       if (didPersist) {
-        this.lastPersistedState = persistedState;
+        this.lastPersistedState = serializedState;
       }
+
+      // Sincronizza a DIFF le collezioni "estese" (magazzino di dettaglio, spese,
+      // HR, provider): nessun enqueue nei punti di modifica, solo i delta.
+      this.runExtendedRemoteSync();
+
       // Sincronizza lo stato con il server LAN per condividerlo con altri dispositivi.
       // ⚠️ Non pushare finché non abbiamo caricato lo stato dal server, altrimenti
       //    sovrascriveremmo i dati condivisi (es. credenziali portale) con lo stato locale vuoto.
       if (this.serverStateReady()) {
-        void this.pushToServer(persistedState);
+        void this.pushToServer(serializedState);
       }
-      this.pendingPersistedState = null;
-      this.localPersistTimer = null;
     }, this.localPersistDelayMs);
   }
 
@@ -3603,6 +4049,54 @@ export class AudiomaxDataService {
     if (value !== undefined) {
       target.set(value);
     }
+  }
+
+  /**
+   * Aggiorna un signal di collezione SOLO se il contenuto è realmente cambiato.
+   *
+   * Perché serve: il refresh periodico dal remoto (ogni 12 s) ricostruisce le
+   * collezioni con nuovi array. Se scrivessimo sempre, ogni giro creerebbe nuovi
+   * riferimenti e Angular ridisegnerebbe tutte le liste della pagina, producendo
+   * il fastidioso "scatto" periodico. Il confronto è una serializzazione JSON,
+   * molto più economica di un re-render completo.
+   */
+  private applyCollectionIfChanged<T>(target: WritableSignal<T>, next: T): void {
+    this.applyReadWriteIfChanged(() => target(), (value) => target.set(value), next);
+  }
+
+  /**
+   * Variante per le collezioni "estese" che non espongono un signal ma una
+   * coppia read()/write(). Stessa logica: scrive solo se il contenuto cambia.
+   */
+  private applyReadWriteIfChanged<T>(read: () => T, write: (value: T) => void, next: T): void {
+    const current = read();
+    if (current === next) {
+      return;
+    }
+    try {
+      if (JSON.stringify(current) === JSON.stringify(next)) {
+        return;
+      }
+    } catch {
+      // In caso di errore di serializzazione preferiamo aggiornare (comportamento storico).
+    }
+    write(next);
+  }
+
+  /**
+   * Unisce gli orari negozio salvati con i valori di default.
+   * Garantisce che tutti i giorni e tutte le fasce esistano anche quando lo stato
+   * salvato è precedente all'introduzione del campo (retrocompatibilità).
+   */
+  private static mergeStoreOpeningHours(
+    defaults: StoreOpeningHours,
+    saved: StoreOpeningHours | undefined,
+  ): StoreOpeningHours {
+    const result = {} as StoreOpeningHours;
+    for (const key of Object.keys(defaults) as StoreWeekdayKey[]) {
+      result[key] = { ...defaults[key], ...(saved?.[key] ?? ({} as StoreDayOpeningHours)) };
+    }
+    return result;
   }
 
   /**
@@ -3688,20 +4182,36 @@ export class AudiomaxDataService {
   // dall'utente mentre loadRemoteState girava) vince sempre **remoto come fonte**. Se invece un id
   // esiste SOLO in locale (è stato creato ex-novo dall'utente nel lasso temporale), viene MANTENUTO
   // e non viene sovrascritto. Così non si perdono record creati dall'utente tra login e fetch.
+  //
+  // ✅ Conflitti `updated_at` (ISS-25): se per `kind:id` esiste una scrittura locale ANCORA in coda
+  // (non risalita al server), la versione locale è per definizione la più recente → vince lei,
+  // altrimenti una risposta remota "vecchia" (SELECT partita prima della modifica) cancellerebbe
+  // la modifica appena fatta. Le righe già risalite restano invece governate dal remoto
+  // (last-writer-wins), così il multi-dispositivo continua a funzionare.
   private mergeRemoteWithLocalUpdates<T extends { id: string }>(
     remoteRows: T[],
     currentLocal: T[],
+    kind: RemoteSyncKind,
   ): T[] {
     if (!remoteRows.length) {
       return currentLocal;
     }
-    const byId = new Map<string, T>();
-    for (const row of remoteRows) {
-      byId.set(row.id, row);
+    const localById = new Map(currentLocal.map((row) => [row.id, row]));
+    // Scarta le righe remote cancellate localmente e non ancora risalite (no "resurrezione").
+    const usableRemote = remoteRows.filter((row) => !this.hasPendingLocalDelete(kind, row.id));
+    if (!usableRemote.length) {
+      return currentLocal;
     }
-    const merged: T[] = [...remoteRows];
+    const merged: T[] = usableRemote.map((row) => {
+      const localRow = localById.get(row.id);
+      if (localRow && this.hasPendingLocalUpsert(kind, row.id)) {
+        return localRow;
+      }
+      return row;
+    });
+    const mergedIds = new Set(merged.map((row) => row.id));
     for (const localRow of currentLocal) {
-      if (!byId.has(localRow.id)) {
+      if (!mergedIds.has(localRow.id)) {
         merged.push(localRow);
       }
     }
@@ -3711,16 +4221,27 @@ export class AudiomaxDataService {
   private mergeRemoteQuotesWithLocalDetails(
     remoteRows: QuoteRecord[],
     currentLocal: QuoteRecord[],
+    kind: RemoteSyncKind = 'quote',
   ): QuoteRecord[] {
     if (!remoteRows.length) {
       return currentLocal;
     }
 
     const localById = new Map(currentLocal.map((item) => [item.id, item]));
-    const merged = remoteRows.map((remoteRow) => {
+    const usableRemote = remoteRows.filter((row) => !this.hasPendingLocalDelete(kind, row.id));
+    const merged = usableRemote.map((remoteRow) => {
       const localRow = localById.get(remoteRow.id);
       if (!localRow) {
         return remoteRow;
+      }
+
+      // Preventivo modificato localmente e non ancora risalito: mantieni i campi
+      // locali (più recenti) ma continua a unire lo storico additivo.
+      if (this.hasPendingLocalUpsert(kind, remoteRow.id)) {
+        return {
+          ...localRow,
+          history: this.mergeQuoteHistory(remoteRow.history, localRow.history),
+        };
       }
 
       return {
@@ -3733,7 +4254,7 @@ export class AudiomaxDataService {
     });
 
     for (const localRow of currentLocal) {
-      if (!remoteRows.some((remoteRow) => remoteRow.id === localRow.id)) {
+      if (!usableRemote.some((remoteRow) => remoteRow.id === localRow.id)) {
         merged.push(localRow);
       }
     }
@@ -3789,12 +4310,7 @@ export class AudiomaxDataService {
    * così non produciamo 404 in console ma manteniamo il badge "schema richiesto".
    */
   private isRemoteTableEnabled(
-    table:
-      | 'cashOperators'
-      | 'warehouseDdts'
-      | 'pendingServices'
-      | 'warehouseOrders'
-      | 'portalCommunications',
+    table: keyof typeof supabaseConfig.remoteSyncEnabled,
   ): boolean {
     return supabaseConfig.remoteSyncEnabled[table] !== false;
   }
@@ -3803,38 +4319,36 @@ export class AudiomaxDataService {
     return Object.values(supabaseConfig.remoteSyncEnabled).some((enabled) => enabled === false);
   }
 
-  private isRemoteKindEnabled(
-    kind:
-      | 'client'
-      | 'quote'
-      | 'appointment'
-      | 'inventory'
-      | 'cash-product'
-      | 'cash-transaction'
-      | 'cash-shift'
-      | 'ticket'
-      | 'cash-operator'
-      | 'warehouse-ddt'
-      | 'pending-service'
-      | 'warehouse-order'
-      | 'portal-communication',
-  ): boolean {
+  private isRemoteKindEnabled(kind: RemoteSyncKind): boolean {
     if (kind === 'cash-operator') return this.isRemoteTableEnabled('cashOperators');
     if (kind === 'warehouse-ddt') return this.isRemoteTableEnabled('warehouseDdts');
     if (kind === 'pending-service') return this.isRemoteTableEnabled('pendingServices');
     if (kind === 'warehouse-order') return this.isRemoteTableEnabled('warehouseOrders');
     if (kind === 'portal-communication') return this.isRemoteTableEnabled('portalCommunications');
+    // Collezioni estese: il flag di abilitazione è quello dichiarato nella config.
+    const extended = this.extendedCollectionForKind(kind);
+    if (extended) return this.isRemoteTableEnabled(extended.enabledKey);
     return true;
   }
 
-  private async loadRemoteState(): Promise<void> {
+  private async loadRemoteState(options: { quiet?: boolean } = {}): Promise<void> {
+    // Modalità RPC del portale: carica solo i dati dell'azienda dell'operatore.
+    if (this.epPortalRpcActive()) {
+      await this.loadPortalBootstrapRpc(options);
+      return;
+    }
+
     const client = this.supabase.client;
 
     if (!client) {
       return;
     }
 
-    this.supabase.connectionState.set('syncing');
+    // Il refresh periodico è "silenzioso": non fa lampeggiare l'indicatore di
+    // sincronizzazione, perché non è un'azione avviata dall'utente.
+    if (!options.quiet) {
+      this.supabase.connectionState.set('syncing');
+    }
 
     // Isolamento multi-azienda: le aziende "normali" vedono solo le proprie righe.
     // Il super admin mantiene il comportamento storico (nessun filtro) per non
@@ -4001,123 +4515,494 @@ export class AudiomaxDataService {
     }
 
     // ===== ISS-02: tutti i .set() sostituiti con merge (locale + remoto) =====
+    // Le scritture passano da applyCollectionIfChanged: durante il refresh
+    // periodico, se il remoto è identico, il signal NON viene toccato e la
+    // pagina non viene ridisegnata (niente "scatto" ogni 12 s).
     if (remoteClients.length) {
-      this.clients.set(this.mergeRemoteWithLocalUpdates(remoteClients, this.clients()));
+      this.applyCollectionIfChanged(this.clients, this.mergeRemoteWithLocalUpdates(remoteClients, this.clients(), 'client'));
     }
 
     if (remoteQuotes.length) {
-      this.quotes.set(this.mergeRemoteQuotesWithLocalDetails(remoteQuotes, this.quotes()));
+      this.applyCollectionIfChanged(this.quotes, this.mergeRemoteQuotesWithLocalDetails(remoteQuotes, this.quotes(), 'quote'));
     }
 
     if (remoteAppointments.length) {
-      this.appointments.set(this.mergeRemoteWithLocalUpdates(remoteAppointments, this.appointments()));
+      this.applyCollectionIfChanged(
+        this.appointments,
+        this.mergeRemoteWithLocalUpdates(remoteAppointments, this.appointments(), 'appointment'),
+      );
     }
 
     if (remoteInventoryItems.length) {
-      this.inventoryItems.set(this.mergeRemoteWithLocalUpdates(remoteInventoryItems, this.inventoryItems()));
+      this.applyCollectionIfChanged(
+        this.inventoryItems,
+        this.mergeRemoteWithLocalUpdates(remoteInventoryItems, this.inventoryItems(), 'inventory'),
+      );
     }
 
     if (remoteCashProducts.length) {
-      this.cashProducts.set(this.mergeRemoteWithLocalUpdates(remoteCashProducts, this.cashProducts()));
+      this.applyCollectionIfChanged(
+        this.cashProducts,
+        this.mergeRemoteWithLocalUpdates(remoteCashProducts, this.cashProducts(), 'cash-product'),
+      );
     }
 
     if (remoteCashTransactions.length) {
-      this.cashTransactions.set(this.mergeRemoteWithLocalUpdates(remoteCashTransactions, this.cashTransactions()));
+      this.applyCollectionIfChanged(
+        this.cashTransactions,
+        this.mergeRemoteWithLocalUpdates(remoteCashTransactions, this.cashTransactions(), 'cash-transaction'),
+      );
     }
 
     if (remoteCashShifts.length) {
-      this.cashShifts.set(this.mergeRemoteWithLocalUpdates(remoteCashShifts, this.cashShifts()));
+      this.applyCollectionIfChanged(
+        this.cashShifts,
+        this.mergeRemoteWithLocalUpdates(remoteCashShifts, this.cashShifts(), 'cash-shift'),
+      );
     }
 
     if (remoteServiceTickets.length) {
-      this.serviceTickets.set(this.mergeRemoteWithLocalUpdates(remoteServiceTickets, this.serviceTickets()));
+      this.applyCollectionIfChanged(
+        this.serviceTickets,
+        this.mergeRemoteWithLocalUpdates(remoteServiceTickets, this.serviceTickets(), 'ticket'),
+      );
     }
 
     // ===== Portale Dipendenti v1 merge =====
     if (remoteWarehouseDdts.length) {
-      this.warehouseDdts.set(this.mergeRemoteWithLocalUpdates(remoteWarehouseDdts, this.warehouseDdts()));
+      this.applyCollectionIfChanged(
+        this.warehouseDdts,
+        this.mergeRemoteWithLocalUpdates(remoteWarehouseDdts, this.warehouseDdts(), 'warehouse-ddt'),
+      );
     }
     if (remotePendingServices.length) {
-      this.pendingServices.set(this.mergeRemoteWithLocalUpdates(remotePendingServices, this.pendingServices()));
+      this.applyCollectionIfChanged(
+        this.pendingServices,
+        this.mergeRemoteWithLocalUpdates(remotePendingServices, this.pendingServices(), 'pending-service'),
+      );
     }
     if (remoteWarehouseOrders.length) {
-      this.warehouseOrders.set(this.mergeRemoteWithLocalUpdates(remoteWarehouseOrders, this.warehouseOrders()));
+      this.applyCollectionIfChanged(
+        this.warehouseOrders,
+        this.mergeRemoteWithLocalUpdates(remoteWarehouseOrders, this.warehouseOrders(), 'warehouse-order'),
+      );
     }
 
-    this.supabase.connectionState.set(hasMissingTable ? 'schema-required' : 'connected');
+    // ===== Collezioni estese (magazzino di dettaglio, spese, HR, provider) =====
+    // Caricamento non bloccante: una tabella mancante segnala 'schema-required'
+    // ma non impedisce il caricamento delle altre collezioni.
+    const extendedMissingTable = await this.loadExtendedRemoteCollections(scope);
+
+    this.supabase.connectionState.set(
+      hasMissingTable || extendedMissingTable ? 'schema-required' : 'connected',
+    );
     this.isRemoteLoaded.set(true);
   }
 
-  private queueRemoteSync(
-    kind:
-      | 'client'
-      | 'quote'
-      | 'appointment'
-      | 'inventory'
-      | 'cash-product'
-      | 'cash-transaction'
-      | 'cash-shift'
-      | 'ticket'
-      | 'cash-operator'
-      | 'warehouse-ddt'
-      | 'pending-service'
-      | 'warehouse-order'
-      | 'portal-communication',
-    payload:
-      | ClientRecord
-      | QuoteRecord
-      | AppointmentRecord
-      | InventoryItemRecord
-      | CashRegisterProductRecord
-      | CashTransactionRecord
-      | CashShiftRecord
-      | ServiceTicketRecord
-      | CashOperatorRecord
-      | WarehouseDdtRecord
-      | PendingServiceRecord
-      | WarehouseOrderRecord
-      | PortalCommunicationRecord,
-  ): void {
-    if (!this.supabase.isConfigured) {
+  /**
+   * Bootstrap RPC del Portale Dipendenti.
+   * Chiama `ep_portal_bootstrap` e popola i signal ESISTENTI con i SOLI dati
+   * dell'azienda dell'operatore. Se il token non è più valido, pulisce la sessione.
+   */
+  private async loadPortalBootstrapRpc(options: { quiet?: boolean } = {}): Promise<void> {
+    const client = this.supabase.client;
+    if (!client || !this.portalRpcToken) {
       return;
     }
 
-    // ✅ Fix ISS-05: promise void con catch esplicito invece di fire-and-forget.
-    // Se il sync remoto fallisce, logghiamo e segnaliamo connectionState='error'
-    // così la UI può mostrare un avviso. I dati locali restano comunque
-    // persistiti in localStorage e verranno ritrasmessi al prossimo avvio.
-    void this.saveRemoteRecord(kind, payload).catch((err) => {
-      console.error(`[queueRemoteSync] fallito kind=${kind} id=${(payload as any)?.id ?? 'n/a'}:`, err);
-      this.supabase.connectionState.set('error');
+    if (!options.quiet) {
+      this.supabase.connectionState.set('syncing');
+    }
+
+    const { data, error } = await client.rpc('ep_portal_bootstrap', {
+      p_token: this.portalRpcToken,
     });
+
+    const payload = (data ?? null) as {
+      ok?: boolean;
+      operator?: Record<string, unknown>;
+      cash_operators?: Record<string, unknown>[];
+      clients?: Record<string, unknown>[];
+      quotes?: Record<string, unknown>[];
+      appointments?: Record<string, unknown>[];
+      inventory_items?: Record<string, unknown>[];
+      cash_products?: Record<string, unknown>[];
+      warehouse_ddts?: Record<string, unknown>[];
+      pending_services?: Record<string, unknown>[];
+      warehouse_orders?: Record<string, unknown>[];
+      portal_communications?: Record<string, unknown>[];
+    } | null;
+
+    if (error || !payload || payload.ok !== true) {
+      // Sessione scaduta o revocata: pulizia e stop (nessun errore bloccante per la UI).
+      console.error('[AudiomaxDataService] bootstrap RPC portale non valido:', error ?? payload);
+      this.clearEpPortalRpcSession();
+      this.supabase.connectionState.set('error');
+      return;
+    }
+
+    // Popola i signal con i mapper esistenti (dati già filtrati per tenant dal server).
+    // applyCollectionIfChanged evita di ridisegnare la pagina quando il bootstrap
+    // periodico riporta dati identici (causa dello "scatto" ogni 12 s).
+    this.applyCollectionIfChanged(
+      this.cashOperators,
+      (payload.cash_operators ?? []).map((row) => this.mapCashOperatorRow(row as unknown as CashOperatorRow)),
+    );
+    this.applyCollectionIfChanged(this.clients, (payload.clients ?? []).map((row) => this.mapClientRow(row as unknown as ClientRow)));
+    this.applyCollectionIfChanged(this.quotes, (payload.quotes ?? []).map((row) => this.mapQuoteRow(row as unknown as QuoteRow)));
+    this.applyCollectionIfChanged(
+      this.appointments,
+      (payload.appointments ?? []).map((row) => this.mapAppointmentRow(row as unknown as AppointmentRow)),
+    );
+    this.applyCollectionIfChanged(
+      this.inventoryItems,
+      (payload.inventory_items ?? []).map((row) => this.mapInventoryItemRow(row as unknown as InventoryItemRow)),
+    );
+    this.applyCollectionIfChanged(
+      this.cashProducts,
+      (payload.cash_products ?? []).map((row) => this.mapCashProductRow(row as unknown as CashProductRow)),
+    );
+    this.applyCollectionIfChanged(this.warehouseDdts, (payload.warehouse_ddts ?? []).map((row) => this.mapWarehouseDdtRow(row)));
+    this.applyCollectionIfChanged(this.pendingServices, (payload.pending_services ?? []).map((row) => this.mapPendingServiceRow(row)));
+    this.applyCollectionIfChanged(this.warehouseOrders, (payload.warehouse_orders ?? []).map((row) => this.mapWarehouseOrderRow(row)));
+    this.applyCollectionIfChanged(
+      this.portalCommunications,
+      (payload.portal_communications ?? []).map((row) =>
+        this.mapPortalCommunicationRow(row as unknown as PortalCommunicationRow),
+      ),
+    );
+
+    this.supabase.connectionState.set('connected');
+    this.serverStateReady.set(true);
+    this.isRemoteLoaded.set(true);
   }
 
-  private queueRemoteDelete(
-    kind:
-      | 'client'
-      | 'quote'
-      | 'appointment'
-      | 'inventory'
-      | 'cash-product'
-      | 'cash-transaction'
-      | 'cash-shift'
-      | 'ticket'
-      | 'cash-operator'
-      | 'warehouse-ddt'
-      | 'pending-service'
-      | 'warehouse-order'
-      | 'portal-communication',
-    id: string,
-  ): void {
+  private queueRemoteSync(kind: RemoteSyncKind, payload: RemoteSyncPayload): void {
     if (!this.supabase.isConfigured) {
       return;
     }
 
-    // ✅ Fix ISS-05: promise void con catch esplicito invece di fire-and-forget.
-    void this.deleteRemoteRecord(kind, id).catch((err) => {
-      console.error(`[queueRemoteDelete] fallito kind=${kind} id=${id}:`, err);
-      this.supabase.connectionState.set('error');
-    });
+    // Deduplica per id: le scritture ravvicinate sullo stesso record vengono
+    // coalesciate (vince l'ultimo payload). Un eventuale delete pendente per lo
+    // stesso record viene annullato (ricreazione).
+    const key = `${kind}:${(payload as { id?: string }).id ?? 'n/a'}`;
+    this.pendingRemoteDeletes.delete(key);
+    this.pendingRemoteUpserts.set(key, { kind, payload });
+    // Traccia la scrittura locale in coda: vince sul remoto fino al flush.
+    this.pendingLocalDeleteKeys.delete(key);
+    this.pendingLocalUpsertKeys.add(key);
+    this.scheduleRemoteSyncFlush();
+  }
+
+  private queueRemoteDelete(kind: RemoteSyncKind, id: string): void {
+    if (!this.supabase.isConfigured) {
+      return;
+    }
+
+    // L'ultima operazione vince: un delete annulla l'upsert pendente per lo
+    // stesso record, e viene a sua volta coalesciato con delete successivi.
+    const key = `${kind}:${id}`;
+    this.pendingRemoteUpserts.delete(key);
+    this.pendingRemoteDeletes.set(key, { kind, id });
+    // Una delete pendente annulla l'upsert pendente e impedisce al remoto di
+    // "risuscitare" la riga durante il merge.
+    this.pendingLocalUpsertKeys.delete(key);
+    this.pendingLocalDeleteKeys.add(key);
+    this.scheduleRemoteSyncFlush();
+  }
+
+  /** Pianifica il flush della coda accumulando le scritture ravvicinate. */
+  private scheduleRemoteSyncFlush(): void {
+    if (this.remoteSyncFlushHandle !== null) {
+      return;
+    }
+
+    // Piccolo debounce: consente di coalesciare più modifiche dello stesso
+    // record (es. durante un form) in un'unica scrittura remota.
+    this.remoteSyncFlushHandle = setTimeout(() => {
+      this.remoteSyncFlushHandle = null;
+      void this.flushRemoteSyncQueue();
+    }, 150);
+  }
+
+  /**
+   * Svuota la coda di sync in modo SEQUENZIALE (una scrittura per volta).
+   *
+   * Prima gli upsert erano fire-and-forget e concorrenti: due scritture sullo
+   * stesso record potevano risolversi fuori ordine e sovrascriversi a vicenda.
+   * Ora ogni record è scritto una sola volta, con l'ultimo payload disponibile.
+   */
+  private async flushRemoteSyncQueue(): Promise<void> {
+    if (this.remoteSyncRunning) {
+      return;
+    }
+
+    this.remoteSyncRunning = true;
+
+    try {
+      while (this.pendingRemoteUpserts.size > 0 || this.pendingRemoteDeletes.size > 0) {
+        // Priorità agli upsert; le delete seguono.
+        const nextUpsert = this.pendingRemoteUpserts.entries().next();
+        if (!nextUpsert.done) {
+          const [key, entry] = nextUpsert.value;
+          this.pendingRemoteUpserts.delete(key);
+          try {
+            await this.saveRemoteRecord(entry.kind, entry.payload);
+          } catch (err) {
+            console.error(`[flushRemoteSyncQueue] upsert fallito kind=${entry.kind} id=${key}:`, err);
+            this.supabase.connectionState.set('error');
+          }
+          this.settlePendingLocalKey(key);
+          continue;
+        }
+
+        const nextDelete = this.pendingRemoteDeletes.entries().next();
+        if (!nextDelete.done) {
+          const [key, entry] = nextDelete.value;
+          this.pendingRemoteDeletes.delete(key);
+          try {
+            await this.deleteRemoteRecord(entry.kind, entry.id);
+          } catch (err) {
+            console.error(`[flushRemoteSyncQueue] delete fallito kind=${entry.kind} id=${entry.id}:`, err);
+            this.supabase.connectionState.set('error');
+          }
+          this.settlePendingLocalKey(key);
+        }
+      }
+    } finally {
+      this.remoteSyncRunning = false;
+      // Se durante il flush sono arrivate nuove scritture, riprogramma il flush.
+      if (this.pendingRemoteUpserts.size > 0 || this.pendingRemoteDeletes.size > 0) {
+        this.scheduleRemoteSyncFlush();
+      }
+    }
+  }
+
+  /**
+   * Rimuove il tracciamento della scrittura locale per una chiave `kind:id`
+   * SOLO se non ci sono più operazioni in coda per quella chiave: così una
+   * scrittura arrivata durante il flush continua a vincere sul remoto.
+   */
+  private settlePendingLocalKey(key: string): void {
+    if (!this.pendingRemoteUpserts.has(key) && !this.pendingRemoteDeletes.has(key)) {
+      this.pendingLocalUpsertKeys.delete(key);
+      this.pendingLocalDeleteKeys.delete(key);
+    }
+  }
+
+  /** True se per `kind:id` esiste una scrittura locale non ancora risalita. */
+  private hasPendingLocalUpsert(kind: string, id: string): boolean {
+    return this.pendingLocalUpsertKeys.has(`${kind}:${id}`);
+  }
+
+  /** True se per `kind:id` esiste una cancellazione locale non ancora risalita. */
+  private hasPendingLocalDelete(kind: string, id: string): boolean {
+    return this.pendingLocalDeleteKeys.has(`${kind}:${id}`);
+  }
+
+  // ==========================================================================
+  // Sync delle collezioni "estese" (magazzino di dettaglio, spese, HR, provider)
+  // --------------------------------------------------------------------------
+  //  A differenza delle entità principali (che accodano la scrittura nel punto
+  //  di modifica), queste collezioni usano un DIFF: ad ogni finestra di debounce
+  //  confrontiamo lo stato attuale con l'ultima fotografia inviata a Supabase e
+  //  accodiamo solo i record nuovi/modificati/cancellati. Così la copertura è
+  //  completa anche per gli aggiornamenti "bulk" senza toccare ogni mutazione.
+  // ==========================================================================
+
+  /** Ultima fotografia inviata al remoto: `kind` → (id → riga serializzata). */
+  private readonly extendedSyncBaseline = new Map<RemoteSyncKind, Map<string, string>>();
+  private extendedSyncCollectionsCache: ExtendedSyncCollection[] | null = null;
+
+  /**
+   * Registro delle collezioni estese. L'ORDINE conta: le entità "padre" (categorie,
+   * fornitori, lotti, articoli) vengono accodate prima delle "figlie", così il
+   * flush sequenziale scrive prima i riferimenti e riduce i conflitti di chiave.
+   */
+  private extendedSyncCollections(): ExtendedSyncCollection[] {
+    if (this.extendedSyncCollectionsCache) {
+      return this.extendedSyncCollectionsCache;
+    }
+
+    const list: ExtendedSyncCollection[] = [
+      { kind: 'inventory-lot', table: supabaseConfig.tables.inventoryLots, enabledKey: 'inventoryLots', read: () => this.warehouseLots(), write: (records) => this.warehouseLots.set(records as WarehouseLotRecord[]) },
+      { kind: 'inventory-movement', table: supabaseConfig.tables.inventoryMovements, enabledKey: 'inventoryMovements', read: () => this.warehouseMovements(), write: (records) => this.warehouseMovements.set(records as WarehouseMovementRecord[]) },
+      { kind: 'inventory-position', table: supabaseConfig.tables.inventoryPositions, enabledKey: 'inventoryPositions', read: () => this.warehousePositions(), write: (records) => this.warehousePositions.set(records as WarehousePositionRecord[]) },
+      { kind: 'inventory-purchase', table: supabaseConfig.tables.inventoryPurchases, enabledKey: 'inventoryPurchases', read: () => this.warehousePurchases(), write: (records) => this.warehousePurchases.set(records as WarehousePurchaseRecord[]) },
+      { kind: 'inventory-adjustment', table: supabaseConfig.tables.inventoryAdjustments, enabledKey: 'inventoryAdjustments', read: () => this.warehouseAdjustments(), write: (records) => this.warehouseAdjustments.set(records as WarehouseAdjustmentRecord[]) },
+      { kind: 'inventory-audit', table: supabaseConfig.tables.inventoryAuditLog, enabledKey: 'inventoryAuditLog', read: () => this.warehouseAuditLog(), write: (records) => this.warehouseAuditLog.set(records as WarehouseAuditRecord[]) },
+      { kind: 'expense-category', table: supabaseConfig.tables.expenseCategories, enabledKey: 'expenseCategories', read: () => this.expenseCategories(), write: (records) => this.expenseCategories.set(records as ExpenseCategoryRecord[]), toColumn: { code: 'codice', label: 'nome', parentCategory: 'categoria_padre', active: 'attiva' } },
+      { kind: 'expense-supplier', table: supabaseConfig.tables.expenseSuppliers, enabledKey: 'expenseSuppliers', read: () => this.expenseSuppliers(), write: (records) => this.expenseSuppliers.set(records as ExpenseSupplierRecord[]), toColumn: { businessName: 'ragione_sociale', vatNumber: 'partita_iva', address: 'indirizzo', contactName: 'contatto', phone: 'telefono', supplyType: 'tipo_fornitura', active: 'attivo' } },
+      { kind: 'expense-payment-method', table: supabaseConfig.tables.expensePaymentMethods, enabledKey: 'expensePaymentMethods', read: () => this.expensePaymentMethods(), write: (records) => this.expensePaymentMethods.set(records as ExpensePaymentMethodRecord[]), toColumn: { label: 'nome', active: 'attivo' } },
+      { kind: 'expense', table: supabaseConfig.tables.expenseRecords, enabledKey: 'expenseRecords', read: () => this.expenseRecords(), write: (records) => this.expenseRecords.set(records as ExpenseRecord[]), toColumn: { description: 'descrizione', categoryId: 'categoria_id', supplierId: 'fornitore_id', genericSupplierLabel: 'fornitore_generico', paymentMode: 'tipo_pagamento', recurringFrequency: 'frequenza_ricorrente', paymentMethodId: 'metodo_pagamento_id', amountGross: 'importo_lordo', vatRate: 'aliquota_iva', amountNet: 'imponibile', amountVat: 'imposta_iva', expenseDate: 'data_spesa', dueDate: 'data_scadenza', status: 'stato', notes: 'note', attachmentName: 'allegato_nome', projectCode: 'codice_progetto', costCenterCode: 'centro_costo', sourceType: 'source_type', sourceReferenceId: 'source_reference_id', createdBy: 'created_by' } },
+      { kind: 'expense-installment', table: supabaseConfig.tables.expenseInstallments, enabledKey: 'expenseInstallments', read: () => this.expenseInstallments(), write: (records) => this.expenseInstallments.set(records as ExpenseInstallmentRecord[]), toColumn: { expenseId: 'spesa_id', installmentNumber: 'numero_rata', dueDate: 'data_scadenza', amount: 'importo', status: 'stato', noticeDaysBefore: 'giorni_preavviso_notifica', paidAt: 'pagata_il' } },
+      { kind: 'expense-notification', table: supabaseConfig.tables.expenseNotifications, enabledKey: 'expenseNotifications', read: () => this.expenseNotifications(), write: (records) => this.expenseNotifications.set(records as ExpenseNotificationRecord[]), toColumn: { expenseId: 'spesa_id', installmentId: 'rata_id', channel: 'canale', daysBeforeDue: 'giorni_prima', sentAt: 'inviato_il', readAt: 'letto_il' } },
+      { kind: 'expense-audit', table: supabaseConfig.tables.expenseAuditLog, enabledKey: 'expenseAuditLog', read: () => this.expenseAuditLog(), write: (records) => this.expenseAuditLog.set(records as ExpenseAuditRecord[]) },
+      { kind: 'payment-provider', table: supabaseConfig.tables.paymentProviders, enabledKey: 'paymentProviders', read: () => this.paymentProviders(), write: (records) => this.paymentProviders.set(records as PaymentProviderRecord[]) },
+      { kind: 'employee-leave', table: supabaseConfig.tables.employeeLeaves, enabledKey: 'employeeLeaves', read: () => this.employeeLeaves(), write: (records) => this.employeeLeaves.set(records as EmployeeLeaveRecord[]) },
+      { kind: 'employee-attendance', table: supabaseConfig.tables.employeeAttendance, enabledKey: 'employeeAttendance', read: () => this.employeeAttendanceRecords(), write: (records) => this.employeeAttendanceRecords.set(records as EmployeeAttendanceRecord[]), toColumn: { date: 'attendance_date' } },
+      { kind: 'store-extra-opening', table: supabaseConfig.tables.storeExtraOpenings, enabledKey: 'storeExtraOpenings', read: () => this.storeExtraOpeningDates(), write: (records) => this.storeExtraOpeningDates.set(records as Array<{ id: string; date: string; note?: string }>), toColumn: { date: 'opening_date' } },
+      { kind: 'store-bulk-closure', table: supabaseConfig.tables.storeBulkClosures, enabledKey: 'storeBulkClosures', read: () => this.storeBulkClosures(), write: (records) => this.storeBulkClosures.set(records as Array<{ id: string; startDate: string; endDate: string; reason: string }>) },
+      // Categorie di servizio: nel gestionale sono semplici stringhe; come righe
+      // remote usiamo l'etichetta stessa come `id` (tabella crm_service_categories).
+      { kind: 'service-category', table: supabaseConfig.tables.serviceCategories, enabledKey: 'serviceCategories', read: () => this.serviceCategories().map((label) => ({ id: label, label })), write: (records) => this.serviceCategories.set(records.map((record) => (record as unknown as { label: string }).label)) },
+    ];
+
+    this.extendedSyncCollectionsCache = list;
+    return list;
+  }
+
+  /** Converte una chiave camelCase in snake_case (es. inventoryItemId → inventory_item_id). */
+  private static toSnakeKey(key: string): string {
+    return key.replace(/[A-Z]/g, (char) => `_${char.toLowerCase()}`);
+  }
+
+  /** Converte una chiave snake_case in camelCase (es. inventory_item_id → inventoryItemId). */
+  private static toCamelKey(key: string): string {
+    return key.replace(/_([a-z0-9])/g, (_match, char: string) => char.toUpperCase());
+  }
+
+  /** Record TS → riga Supabase (nomi colonna in snake_case). */
+  private toExtendedRow(collection: ExtendedSyncCollection, record: Record<string, unknown>): ExtendedRemoteRow {
+    const row: Record<string, unknown> = {};
+    for (const [field, value] of Object.entries(record)) {
+      if (value === undefined) {
+        continue;
+      }
+      // tenant_id non è mai presente nei record locali: viene aggiunto al momento della scrittura.
+      const column = field === 'tenantId' ? 'tenant_id' : collection.toColumn?.[field] ?? AudiomaxDataService.toSnakeKey(field);
+      row[column] = value;
+    }
+    return row as ExtendedRemoteRow;
+  }
+
+  /** Riga Supabase → record TS (nomi campo in camelCase). */
+  private fromExtendedRow(collection: ExtendedSyncCollection, row: Record<string, unknown>): { id: string } {
+    const inverse: Record<string, string> = {};
+    for (const [field, column] of Object.entries(collection.toColumn ?? {})) {
+      inverse[column] = field;
+    }
+
+    const record: Record<string, unknown> = {};
+    for (const [column, value] of Object.entries(row)) {
+      // Le colonne di servizio non fanno parte del record applicativo.
+      if (column === 'tenant_id' || column === 'updated_at') {
+        continue;
+      }
+      record[inverse[column] ?? AudiomaxDataService.toCamelKey(column)] = value;
+    }
+    return record as { id: string };
+  }
+
+  /** Collezione estesa associata a un `kind` (o null per i kind storici). */
+  private extendedCollectionForKind(kind: RemoteSyncKind): ExtendedSyncCollection | null {
+    return this.extendedSyncCollections().find((collection) => collection.kind === kind) ?? null;
+  }
+
+  /**
+   * Confronta le collezioni estese con l'ultima fotografia inviata e accoda solo
+   * le differenze. Gira nella finestra di debounce di `scheduleLocalPersist`,
+   * quando lo stato è già stato serializzato una volta (nessun costo aggiuntivo).
+   */
+  private runExtendedRemoteSync(): void {
+    if (!this.supabase.isConfigured || !this.isRemoteLoaded() || this.epPortalRpcActive()) {
+      return;
+    }
+
+    for (const collection of this.extendedSyncCollections()) {
+      if (!this.isRemoteTableEnabled(collection.enabledKey)) {
+        continue;
+      }
+
+      const rowsById = new Map<string, ExtendedRemoteRow>();
+      for (const record of collection.read()) {
+        rowsById.set(record.id, this.toExtendedRow(collection, record as unknown as Record<string, unknown>));
+      }
+
+      // Prima esecuzione (o dopo un caricamento remoto): la fotografia corrente
+      // diventa la base, senza accodare nulla (evita un push massivo all'avvio).
+      const previous = this.extendedSyncBaseline.get(collection.kind) ?? new Map<string, string>();
+      const current = new Map<string, string>();
+      for (const [id, row] of rowsById) {
+        current.set(id, JSON.stringify(row));
+      }
+
+      for (const [id, serialized] of current) {
+        if (previous.get(id) !== serialized) {
+          this.queueRemoteSync(collection.kind, rowsById.get(id)!);
+        }
+      }
+      for (const id of previous.keys()) {
+        if (!current.has(id)) {
+          this.queueRemoteDelete(collection.kind, id);
+        }
+      }
+
+      this.extendedSyncBaseline.set(collection.kind, current);
+    }
+  }
+
+  /**
+   * Legge da Supabase le collezioni estese e le fonde con lo stato locale.
+   * È non bloccante: una tabella mancante viene segnalata con 'schema-required'
+   * ma non impedisce il caricamento delle altre (stesso criterio delle tabelle
+   * opzionali del portale).
+   */
+  private async loadExtendedRemoteCollections(
+    scope: <T>(query: T) => T,
+  ): Promise<boolean> {
+    const client = this.supabase.client;
+    if (!client) {
+      return false;
+    }
+
+    const collections = this.extendedSyncCollections().filter((collection) =>
+      this.isRemoteTableEnabled(collection.enabledKey),
+    );
+
+    const results = await Promise.all(
+      collections.map(async (collection) => ({
+        collection,
+        result: await scope(client.from(collection.table).select('*')),
+      })),
+    );
+
+    let missingTable = false;
+    for (const { collection, result } of results) {
+      const error = (result as { error?: unknown }).error;
+      if (error) {
+        if (this.isMissingTableError(error)) {
+          missingTable = true;
+        }
+        continue;
+      }
+
+      const rows = ((result as { data?: Record<string, unknown>[] }).data ?? []);
+      if (!rows.length) {
+        // Tabella esistente ma vuota: NON impostiamo la fotografia, così i record
+        // solo-locali (es. prima migrazione) vengono risaliti al primo diff.
+        continue;
+      }
+
+      const remoteRecords = rows.map((row) => this.fromExtendedRow(collection, row));
+      this.applyReadWriteIfChanged(
+        () => collection.read(),
+        (value) => collection.write(value),
+        this.mergeRemoteWithLocalUpdates(remoteRecords, collection.read(), collection.kind),
+      );
+      // La fotografia del remoto diventa la base del DIFF: le righe appena lette
+      // non vengono rispedite, mentre i record solo-locali o "local wins" sì.
+      const baseline = new Map<string, string>();
+      for (const record of remoteRecords) {
+        baseline.set(
+          record.id,
+          JSON.stringify(this.toExtendedRow(collection, record as unknown as Record<string, unknown>)),
+        );
+      }
+      this.extendedSyncBaseline.set(collection.kind, baseline);
+    }
+
+    return missingTable;
   }
 
   private async seedRemoteTables(): Promise<void> {
@@ -4233,35 +5118,19 @@ export class AudiomaxDataService {
   }
 
   private async saveRemoteRecord(
-    kind:
-      | 'client'
-      | 'quote'
-      | 'appointment'
-      | 'inventory'
-      | 'cash-product'
-      | 'cash-transaction'
-      | 'cash-shift'
-      | 'ticket'
-      | 'cash-operator'
-      | 'warehouse-ddt'
-      | 'pending-service'
-      | 'warehouse-order'
-      | 'portal-communication',
-    payload:
-      | ClientRecord
-      | QuoteRecord
-      | AppointmentRecord
-      | InventoryItemRecord
-      | CashRegisterProductRecord
-      | CashTransactionRecord
-      | CashShiftRecord
-      | ServiceTicketRecord
-      | CashOperatorRecord
-      | WarehouseDdtRecord
-      | PendingServiceRecord
-      | WarehouseOrderRecord
-      | PortalCommunicationRecord,
+    kind: RemoteSyncKind,
+    payload: RemoteSyncPayload,
   ): Promise<void> {
+    // Modalità RPC del portale: scrittura validata lato server (solo entità ammesse).
+    if (this.epPortalRpcActive()) {
+      const entity = this.epRpcEntityForKind(kind);
+      if (entity) {
+        await this.epPortalRpcWrite(entity, 'upsert', this.epRpcRowForKind(kind, payload));
+        return;
+      }
+      // Kind non usato dal portale (client, cash-product, ...): comportamento attuale.
+    }
+
     const client = this.supabase.client;
 
     if (!client) {
@@ -4280,6 +5149,23 @@ export class AudiomaxDataService {
     const tenantId = this.auth.tenantId();
     const tag = <T extends object>(row: T): T =>
       tenantId && tenantId !== SUPER_ADMIN_TENANT_ID ? ({ ...row, tenant_id: tenantId } as T) : row;
+
+    // Collezioni estese: il payload è già una riga con nomi colonna DB (snake_case)
+    // preparata dal diff di sync; nessuna traduzione aggiuntiva è richiesta.
+    const extendedCollection = this.extendedCollectionForKind(kind);
+    if (extendedCollection) {
+      const extendedResult = await client
+        .from(extendedCollection.table)
+        .upsert(tag(payload as ExtendedRemoteRow));
+      if (extendedResult.error) {
+        this.supabase.connectionState.set(
+          this.isMissingTableError(extendedResult.error) ? 'schema-required' : 'error',
+        );
+        return;
+      }
+      this.supabase.connectionState.set('connected');
+      return;
+    }
 
     const result =
       kind === 'client'
@@ -4362,23 +5248,17 @@ export class AudiomaxDataService {
     this.supabase.connectionState.set('connected');
   }
 
-  private async deleteRemoteRecord(
-    kind:
-      | 'client'
-      | 'quote'
-      | 'appointment'
-      | 'inventory'
-      | 'cash-product'
-      | 'cash-transaction'
-      | 'cash-shift'
-      | 'ticket'
-      | 'cash-operator'
-      | 'warehouse-ddt'
-      | 'pending-service'
-      | 'warehouse-order'
-      | 'portal-communication',
-    id: string,
-  ): Promise<void> {
+  private async deleteRemoteRecord(kind: RemoteSyncKind, id: string): Promise<void> {
+    // Modalità RPC del portale: cancellazione validata lato server.
+    if (this.epPortalRpcActive()) {
+      const entity = this.epRpcEntityForKind(kind);
+      if (entity) {
+        await this.epPortalRpcWrite(entity, 'delete', {}, id);
+        return;
+      }
+      // Kind non usato dal portale: comportamento attuale.
+    }
+
     const client = this.supabase.client;
 
     if (!client) {
@@ -4391,6 +5271,20 @@ export class AudiomaxDataService {
     }
 
     this.supabase.connectionState.set('syncing');
+
+    // Collezioni estese: la tabella è risolta dal registro delle collezioni.
+    const extendedCollection = this.extendedCollectionForKind(kind);
+    if (extendedCollection) {
+      const extendedResult = await client.from(extendedCollection.table).delete().eq('id', id);
+      if (extendedResult.error) {
+        this.supabase.connectionState.set(
+          this.isMissingTableError(extendedResult.error) ? 'schema-required' : 'error',
+        );
+        return;
+      }
+      this.supabase.connectionState.set('connected');
+      return;
+    }
 
     const table =
       kind === 'client'

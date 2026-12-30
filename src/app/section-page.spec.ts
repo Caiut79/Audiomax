@@ -50,14 +50,14 @@ describe('SectionPageComponent Form Pattern', () => {
       email: 'draft@example.com',
     });
 
-    const saved = localStorage.getItem('audiomax-form-draft:client');
+    const saved = localStorage.getItem('audiomax-form-draft:shared:client');
     expect(saved).toContain('Cliente Test Draft');
     expect(component.hasFormDraft('client')).toBe(true);
   });
 
   it('ripristina una bozza quando si apre la maschera cliente', () => {
     localStorage.setItem(
-      'audiomax-form-draft:client',
+      'audiomax-form-draft:shared:client',
       JSON.stringify({
         savedAt: new Date().toISOString(),
         value: {

@@ -2,6 +2,7 @@ import { DestroyRef, Injectable, inject, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormGroup } from '@angular/forms';
 
+import { AuthService, SUPER_ADMIN_TENANT_ID } from './auth.service';
 import { BrowserStorageService } from './browser-storage.service';
 
 @Injectable({
@@ -9,6 +10,7 @@ import { BrowserStorageService } from './browser-storage.service';
 })
 export class FormDraftService {
   private readonly storage = inject(BrowserStorageService);
+  private readonly auth = inject(AuthService);
   private readonly storagePrefix = 'audiomax-form-draft';
   private readonly draftMeta = signal<Record<string, string | null>>({});
   private readonly pausedKeys = new Set<string>();
@@ -76,7 +78,12 @@ export class FormDraftService {
   }
 
   private storageKey(key: string): string {
-    return `${this.storagePrefix}:${key}`;
+    // Prefisso tenant: le bozze non devono "trapelare" tra account diversi
+    // sullo stesso browser. Il super-admin (o la sessione non ancora caricata)
+    // usa uno scope condiviso.
+    const tenant = this.auth.tenantId();
+    const scope = tenant && tenant !== SUPER_ADMIN_TENANT_ID ? tenant : 'shared';
+    return `${this.storagePrefix}:${scope}:${key}`;
   }
 
   private readDraft(key: string): { savedAt: string; value: unknown } | null {

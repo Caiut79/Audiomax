@@ -101,7 +101,7 @@
 
   span {
     color: var(--text-soft);
-    font-size: 0.68rem;
+    font-size: 0.75rem;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.05em;
@@ -696,7 +696,7 @@
 
 .dash-focus-kicker {
   color: var(--accent);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   font-weight: 800;
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -819,7 +819,7 @@
   }
 }
 
-@media (min-width: 1280px) and (max-width: 1480px) {
+@media (min-width: 1280px) and (max-width: 1440px) {
   .dash-hero-side {
     min-width: 19rem;
   }
@@ -981,7 +981,7 @@
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--accent);
-  font-size: 0.74rem;
+  font-size: 0.75rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
@@ -1000,7 +1000,7 @@
   span {
     padding: 0.35rem;
     text-align: center;
-    font-size: 0.72rem;
+    font-size: 0.75rem;
     font-weight: 700;
     color: var(--text-soft);
     text-transform: uppercase;
@@ -1142,7 +1142,7 @@
     border-radius: var(--radius-full);
     background: var(--surface-inset);
     color: var(--text-soft);
-    font-size: 0.68rem;
+    font-size: 0.75rem;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
   }
@@ -1156,7 +1156,7 @@
 
 .month-holiday-label {
   color: var(--danger);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -1173,14 +1173,14 @@
   overflow: hidden;
 
   strong {
-    font-size: 0.68rem;
+    font-size: 0.75rem;
     color: var(--text-primary);
     font-variant-numeric: tabular-nums;
   }
 
   span {
     color: var(--text-muted);
-    font-size: 0.64rem;
+    font-size: 0.75rem;
     line-height: 1.2;
     white-space: nowrap;
     overflow: hidden;
@@ -1210,13 +1210,13 @@
 
 .month-more {
   color: var(--text-muted);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   font-weight: 650;
 }
 
 .month-empty {
   color: var(--text-soft);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   opacity: 0.5;
 }
 
@@ -1403,7 +1403,7 @@ a.calendar-selected-item:hover {
 
   span {
     color: var(--text-soft);
-    font-size: 0.72rem;
+    font-size: 0.75rem;
   }
 }
 
@@ -1799,7 +1799,7 @@ a.calendar-selected-item:hover {
 
 .dashboard-alert-kicker {
   color: var(--text-muted);
-  font-size: 0.66rem;
+  font-size: 0.75rem;
   font-weight: 800;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -2045,7 +2045,7 @@ a.calendar-selected-item:hover {
 
   span {
     color: var(--text-soft);
-    font-size: 0.72rem;
+    font-size: 0.75rem;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.05em;
@@ -2065,7 +2065,7 @@ a.calendar-selected-item:hover {
   justify-content: center;
   padding: 0.25rem 0.55rem;
   border-radius: var(--radius-full);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 700;
   text-transform: capitalize;
   white-space: nowrap;
@@ -2143,9 +2143,9 @@ a.calendar-selected-item:hover {
   }
 }
 
-// Tablet: sotto i 1180px la colonna operativa va sotto al calendario,
+// Tablet: sotto il breakpoint xl (1280px) la colonna operativa va sotto al calendario,
 // così non comprime le celle del calendario e non genera scroll orizzontale.
-@media (max-width: 1180px) {
+@media (max-width: 1280px) {
 
   .dash-primary-grid,
   .dash-primary-grid-calendar {
@@ -2475,7 +2475,7 @@ a.calendar-selected-item:hover {
   }
 
   span {
-    font-size: 0.72rem;
+    font-size: 0.75rem;
     opacity: 0.78;
     line-height: 1.2;
     color: inherit;
@@ -2558,7 +2558,7 @@ a.calendar-selected-item:hover {
   }
 
   span {
-    font-size: 0.72rem;
+    font-size: 0.75rem;
     opacity: 0.7;
     color: inherit;
   }
@@ -2631,7 +2631,7 @@ a.calendar-selected-item:hover {
 }
 
 // Su desktop, calendario e priorita' condividono l'altezza disponibile.
-@media (min-width: 1181px) and (min-height: 700px) {
+@media (min-width: 1281px) and (min-height: 700px) {
   .dashboard-simple:not(:has(.search-results-panel)) {
     height: calc(100dvh - 4.8rem);
     grid-template-rows: auto auto auto minmax(0, 1fr);

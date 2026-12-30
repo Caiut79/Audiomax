@@ -43,3 +43,29 @@ export const guestGuard: CanActivateFn = async () => {
 
   return router.createUrlTree(['/dashboard']);
 };
+
+/**
+ * Guardia di ruolo per le sezioni riservate.
+ *
+ * Oltre all'autenticazione (come `authGuard`) verifica il ruolo effettivo lato
+ * applicazione, così una sezione riservata (es. Registro attività) non è
+ * raggiungibile via URL diretto da un profilo "Operativo".
+ *
+ * @param options.ownerOnly true = accesso consentito solo al titolare.
+ */
+export const roleGuard = (options: { ownerOnly?: boolean } = {}): CanActivateFn => async () => {
+  const auth = inject(AuthService);
+  const router = inject(Router);
+
+  await auth.ensureAuthBackendProbe();
+
+  if (!auth.isAuthenticated()) {
+    return router.createUrlTree(['/login']);
+  }
+
+  if (options.ownerOnly && !auth.isOwner()) {
+    return router.createUrlTree(['/dashboard']);
+  }
+
+  return true;
+};

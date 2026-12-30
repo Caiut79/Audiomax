@@ -1,5 +1,14 @@
 import { DOCUMENT } from '@angular/common';
-import { afterNextRender, Directive, ElementRef, HostListener, inject, OnDestroy } from '@angular/core';
+import {
+  afterNextRender,
+  Directive,
+  ElementRef,
+  EventEmitter,
+  HostListener,
+  inject,
+  OnDestroy,
+  Output,
+} from '@angular/core';
 
 let titleSequence = 0;
 
@@ -84,6 +93,49 @@ export class UiDialogDirective implements OnDestroy {
     if (index >= 0) UiDialogDirective.dialogs.splice(index, 1);
     if (wasTopmost && this.previousFocus?.isConnected) {
       this.previousFocus.focus({ preventScroll: true });
+    }
+  }
+}
+
+/**
+ * Direttiva per lo sfondo cliccabile dei popup (overlay / maschera).
+ *
+ * Chiude il popup solo quando il click è realmente avvenuto sullo sfondo.
+ * Il problema risolto: se l'utente inizia a selezionare del testo (o a
+ * trascinare) DENTRO il popup e rilascia il mouse FUORI dalla finestra, il
+ * browser genera un `click` sullo sfondo (antenato comune) e il popup si
+ * chiudeva accidentalmente. Qui tracciamo dove è iniziata la pressione del
+ * mouse, quindi quel caso non chiude più nulla.
+ *
+ * Uso: `<div class="mio-sfondo" uiBackdropClose (uiBackdropClose)="chiudi()">`.
+ * Una pressione avviata sullo sfondo e rilasciata sullo sfondo chiude come prima.
+ */
+@Directive({ selector: '[uiBackdropClose]' })
+export class UiBackdropCloseDirective {
+  private readonly element = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
+  /** True se la pressione del mouse è iniziata sullo sfondo stesso. */
+  private pressedOnBackdrop = false;
+
+  /** Emesso quando il popup va chiuso perché è stato cliccato lo sfondo. */
+  @Output() readonly uiBackdropClose = new EventEmitter<void>();
+
+  @HostListener('mousedown', ['$event'])
+  protected onMouseDown(event: MouseEvent): void {
+    this.pressedOnBackdrop = event.target === this.element;
+  }
+
+  @HostListener('click', ['$event'])
+  protected onClick(event: MouseEvent): void {
+    // I click senza interazione reale del mouse (es. Esc dalla direttiva dei
+    // dialoghi, che invoca .click() sullo sfondo) devono chiudere normalmente.
+    if (!event.isTrusted) {
+      this.uiBackdropClose.emit();
+      return;
+    }
+    // Chiude solo se la pressione è iniziata sullo sfondo: mai chiudere se
+    // l'utente stava selezionando/trascinando dentro il popup.
+    if (this.pressedOnBackdrop) {
+      this.uiBackdropClose.emit();
     }
   }
 }

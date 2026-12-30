@@ -1,4 +1,5 @@
-import { ChangeDetectionStrategy, Component, HostListener, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, HostListener, computed, effect, inject, signal } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { filter } from 'rxjs';
 
@@ -8,10 +9,13 @@ import { BrowserStorageService } from './browser-storage.service';
 import { CompanyProfileRecord } from './crm-runtime-data';
 import { crmSections } from './crm-sections';
 import { ThemeService } from './theme.service';
+import { TourService } from './tour.service';
+import { TourWindowComponent } from './tour-window';
+import { UiBackdropCloseDirective } from './ui-dialog.directive';
 
 @Component({
   selector: 'app-root',
-  imports: [RouterOutlet, RouterLink, RouterLinkActive],
+  imports: [RouterOutlet, RouterLink, RouterLinkActive, UiBackdropCloseDirective, TourWindowComponent],
   templateUrl: './app.html',
   styleUrl: './app.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -23,6 +27,10 @@ export class App {
   private readonly themeService = inject(ThemeService);
   private readonly router = inject(Router);
   private readonly rootRoute = inject(ActivatedRoute);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly tour = inject(TourService);
+  /** Evita che il tutorial si riapra da solo più di una volta nella stessa sessione. */
+  private readonly tourAutoStartDone = signal(false);
   private readonly sidebarStorageKey = 'audiomax-sidebar-collapsed';
 
   // ✅ EP v3: Portale Dipendenti STANDALONE (via route data standalonePortal === true).
@@ -170,6 +178,61 @@ export class App {
       !this.companyProfile().legalName.trim(),
   );
 
+  // ========================================================================
+  // AVVISO SCADENZA LICENZA · promemoria mostrato all'avvio del gestionale
+  // ========================================================================
+  /** Giorni di preavviso prima della scadenza entro cui mostrare l'avviso. */
+  private readonly licenseWarningDays = 10;
+  /** True quando l'utente ha chiuso l'avviso in questa sessione di lavoro. */
+  protected readonly licenseNoticeDismissed = signal(false);
+
+  /**
+   * Dati del promemoria di scadenza licenza, oppure null quando non va mostrato.
+   * Compare da 10 giorni prima della scadenza, solo nella shell CRM e per
+   * l'azienda cliente (mai per il super admin). Diventa "critico" negli ultimi
+   * 3 giorni per aumentare la priorità visiva.
+   */
+  protected readonly licenseNotice = computed<{
+    daysLeft: number;
+    expiryLabel: string;
+    title: string;
+    critical: boolean;
+  } | null>(() => {
+    const daysLeft = this.auth.licenseDaysLeft();
+    const expiresAtIso = this.auth.licenseExpiresAt();
+    if (
+      this.hideCrmShell() ||
+      !this.auth.isAuthenticated() ||
+      this.auth.isSuperAdmin() ||
+      daysLeft === null ||
+      expiresAtIso === null ||
+      daysLeft > this.licenseWarningDays ||
+      daysLeft < 0
+    ) {
+      return null;
+    }
+
+    const expiryLabel = new Intl.DateTimeFormat('it-IT', {
+      day: '2-digit',
+      month: 'long',
+      year: 'numeric',
+    }).format(new Date(expiresAtIso));
+
+    const title =
+      daysLeft === 0
+        ? 'La licenza scade oggi'
+        : daysLeft <= 3
+          ? 'Licenza in scadenza imminente'
+          : 'La licenza sta per scadere';
+
+    return { daysLeft, expiryLabel, title, critical: daysLeft <= 3 };
+  });
+
+  /** Chiude il promemoria di scadenza licenza per la sessione corrente. */
+  protected dismissLicenseNotice(): void {
+    this.licenseNoticeDismissed.set(true);
+  }
+
   protected readonly globalSearchOpen = signal(false);
   protected readonly globalSearchQuery = signal('');
   protected readonly globalSearchSelectedIndex = signal(0);
@@ -191,7 +254,11 @@ export class App {
 
     // ✅ EP v3: aggiorna hideCrmShell su NavigationEnd (la route lazy-loaded ha data.standalonePortal sulla leaf)
     this.router.events
-      .pipe(filter((e): e is NavigationEnd => e instanceof NavigationEnd))
+      .pipe(
+        filter((e): e is NavigationEnd => e instanceof NavigationEnd),
+        // Chiude automaticamente la sottoscrizione quando la shell viene distrutta.
+        takeUntilDestroyed(this.destroyRef),
+      )
       .subscribe(() => {
         // Attraversa tutta la gerarchia ActivatedRoute fino alla foglia per trovare 'standalonePortal'
         let child: ActivatedRoute | null = this.rootRoute.firstChild;
@@ -218,11 +285,38 @@ export class App {
         }
       });
     }
+
+    // Avvia automaticamente il tutorial guidato al primo accesso utile.
+    // Attende che non ci siano popup iniziali aperti (dati azienda / licenza)
+    // per non sovrapporre le finestre; parte una sola volta per sessione.
+    effect(() => {
+      if (this.tourAutoStartDone()) {
+        return;
+      }
+      const ready =
+        !this.hideCrmShell() &&
+        this.auth.isAuthenticated() &&
+        !this.auth.isSuperAdmin() &&
+        !this.showCompanyOnboarding() &&
+        !this.licenseNotice();
+      if (!ready) {
+        return;
+      }
+      this.tourAutoStartDone.set(true);
+      // Non riproporre se già completato o disattivato dall'utente.
+      if (!this.tour.completed() && !this.tour.disabled()) {
+        this.tour.start();
+      }
+    });
   }
 
   /** Chiude la sessione e riporta alla pagina di accesso. */
-  protected logout(): void {
-    this.auth.logout();
+  protected async logout(): Promise<void> {
+    // Attendiamo la chiusura effettiva della sessione (inclusa la revoca del
+    // token Supabase) prima di navigare: altrimenti il reload immediato poteva
+    // rileggere le credenziali residue e riaprire il gestionale, facendo
+    // sembrare il pulsante "Esci" non funzionante.
+    await this.auth.logout();
     window.location.assign('/login');
   }
 

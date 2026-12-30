@@ -395,7 +395,7 @@
 }
 
 @if (globalSearchOpen()) {
-<div class="global-search-overlay" (click)="closeGlobalSearch()">
+<div class="global-search-overlay" uiBackdropClose (uiBackdropClose)="closeGlobalSearch()">
   <div class="global-search-modal" (click)="$event.stopPropagation()" role="dialog" aria-modal="true"
     aria-label="Ricerca globale">
     <div class="global-search-head">
@@ -436,6 +436,9 @@
   </div>
 </div>
 }
+<!-- Tutorial guidato: finestra mobile e non bloccante, sopra il gestionale -->
+<app-tour-window />
+
 @if (showCompanyOnboarding()) {
 <div class="ui-modal-overlay onboarding-overlay">
   <div class="ui-modal onboarding-modal" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
@@ -532,5 +535,43 @@
     </div>
   </div>
 </div>
+}
+@if (licenseNotice(); as notice) {
+@if (!licenseNoticeDismissed()) {
+<div class="ui-modal-overlay license-notice-overlay">
+  <div class="ui-modal license-notice-modal" role="alertdialog" aria-modal="true"
+    aria-labelledby="license-notice-title" aria-describedby="license-notice-desc">
+    <div class="ui-modal-head license-notice-head" [class.is-critical]="notice.critical">
+      <span class="license-notice-icon" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7.5V12l3 1.8" />
+        </svg>
+      </span>
+      <h2 class="license-notice-title" id="license-notice-title">{{ notice.title }}</h2>
+    </div>
+
+    <div class="ui-modal-body">
+      <p class="license-notice-desc" id="license-notice-desc">
+        La licenza di Audiomax CRM scade il <strong>{{ notice.expiryLabel }}</strong>.
+        @if (notice.daysLeft === 0) {
+        <span>La scadenza è oggi: rinnova subito, dal giorno successivo l'accesso al gestionale verrà sospeso.</span>
+        } @else if (notice.daysLeft === 1) {
+        <span>Manca <strong>1 giorno</strong>: rinnova prima della scadenza per non interrompere l'accesso al
+          gestionale.</span>
+        } @else {
+        <span>Mancano <strong>{{ notice.daysLeft }} giorni</strong>: rinnova prima della scadenza per non interrompere
+          l'accesso al gestionale.</span>
+        }
+      </p>
+
+      <div class="license-notice-actions">
+        <button type="button" class="btn-primary" (click)="dismissLicenseNotice()">Ho capito</button>
+      </div>
+    </div>
+  </div>
+</div>
+}
 }
 } <!-- fine @else !hideCrmShell() -->

@@ -1,6 +1,8 @@
 import { Injectable, signal } from '@angular/core';
-import { BrowserMultiFormatReader, IScannerControls } from '@zxing/browser';
-import { Result } from '@zxing/library';
+// Import SOLO di tipo: vengono cancellati in compilazione, quindi NON trascinano
+// la libreria nel bundle. Il codice effettivo viene caricato on-demand (vedi start()).
+import type { BrowserMultiFormatReader, IScannerControls } from '@zxing/browser';
+import type { Result } from '@zxing/library';
 
 /** Stato dei permessi della fotocamera */
 export type EpCameraPermissionState = 'prompt' | 'granted' | 'denied' | 'unsupported';
@@ -91,7 +93,10 @@ export class EpScannerService {
       this.stop();
     }
 
-    // BrowserMultiFormatReader supporta tutti i formati più comuni
+    // BrowserMultiFormatReader supporta tutti i formati più comuni.
+    // Caricamento on-demand: la libreria zxing viene scaricata solo al primo scan,
+    // così non pesa sull'apertura delle pagine del gestionale.
+    const { BrowserMultiFormatReader } = await import('@zxing/browser');
     this.reader = new BrowserMultiFormatReader();
 
     try {

@@ -1,5 +1,6 @@
 import { CommonModule } from '@angular/common';
 import { ChangeDetectionStrategy, Component, computed, DestroyRef, effect, inject, signal } from '@angular/core';
+import { toSignal } from '@angular/core/rxjs-interop';
 import { FormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 
@@ -589,8 +590,10 @@ export class DashboardPageComponent {
     return alerts;
   });
   protected readonly dashboardQuickQuotes = computed(() => {
-    const appointmentType = this.dashboardAppointmentForm.controls.appointmentType.value;
-    const customerName = this.dashboardAppointmentForm.controls.customerName.value.trim().toLowerCase();
+    // ✅ Fix: legge i SIGNAL derivati dai valueChanges (non i .value dei FormControl,
+    // che non sono reattivi): così la lista si filtra mentre l'utente digita il cliente.
+    const appointmentType = this.dashApptType();
+    const customerName = this.dashApptCustomerName().trim().toLowerCase();
 
     return this.data
       .quotes()
@@ -612,7 +615,8 @@ export class DashboardPageComponent {
     this.data.clients().slice().sort((left, right) => left.name.localeCompare(right.name, 'it-IT')),
   );
   protected readonly dashboardSelectedQuote = computed(() => {
-    const quoteId = this.dashboardAppointmentForm.controls.linkedQuoteId.value;
+    // ✅ Fix: usa il signal derivato da linkedQuoteId per restare reattivo alla selezione.
+    const quoteId = this.dashApptLinkedQuoteId();
     return this.data.quotes().find((quote) => quote.id === quoteId) ?? null;
   });
   protected readonly dashboardAppointmentForm = this.formBuilder.nonNullable.group({
@@ -626,6 +630,20 @@ export class DashboardPageComponent {
     linkedQuoteId: this.formBuilder.nonNullable.control<string>(''),
     status: this.formBuilder.nonNullable.control<AppointmentRecord['status']>('programmato'),
   });
+  // ✅ Fix REV: signal derivati dai campi del form appuntamento, così i computed
+  // dipendono da valori reattivi (i .value dei FormControl non lo sono).
+  protected readonly dashApptCustomerName = toSignal(
+    this.dashboardAppointmentForm.controls.customerName.valueChanges,
+    { initialValue: this.dashboardAppointmentForm.controls.customerName.value },
+  );
+  protected readonly dashApptType = toSignal(
+    this.dashboardAppointmentForm.controls.appointmentType.valueChanges,
+    { initialValue: this.dashboardAppointmentForm.controls.appointmentType.value },
+  );
+  protected readonly dashApptLinkedQuoteId = toSignal(
+    this.dashboardAppointmentForm.controls.linkedQuoteId.valueChanges,
+    { initialValue: this.dashboardAppointmentForm.controls.linkedQuoteId.value },
+  );
   protected readonly appointmentCalendarDays = computed(() => {
     const appointments = [...this.data.appointments()].sort((left, right) =>
       left.scheduledAt.localeCompare(right.scheduledAt),

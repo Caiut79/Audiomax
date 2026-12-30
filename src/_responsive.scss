@@ -1,0 +1,49 @@
+// Sorgente unico per i breakpoint e i mixin responsive del Design System.
+//
+// Questo partial NON emette CSS: contiene solo la mappa dei breakpoint e i due
+// mixin, così può essere importato sia dagli stili globali (styles.scss) sia
+// dagli stili dei componenti (es. section-page.scss) senza duplicare regole.
+//
+// Utilizzo: @use 'responsive' as *;  oppure  @use '../responsive' as *;
+// Poi:     @include respond-to(md) { ... }   → @media (min-width: 768px)
+//          @include respond-to-max(md) { ... } → @media (max-width: 767.98px)
+
+// Modulo ufficiale per le mappe: evita le funzioni globali deprecate
+// (map-has-key/map-get) che verranno rimosse in Dart Sass 3.0.
+@use 'sass:map';
+
+// Mappa centralizzata dei breakpoint responsive
+$breakpoints: (
+  xs: 480px,
+  sm: 640px,
+  md: 768px,
+  lg: 1024px,
+  xl: 1280px,
+  2xl: 1440px,
+);
+
+// Mixin responsive: min-width mobile-first
+@mixin respond-to($bp) {
+  @if map.has-key($breakpoints, $bp) {
+    @media (min-width: map.get($breakpoints, $bp)) {
+      @content;
+    }
+  }
+
+  @else {
+    @warn "Breakpoint '#{$bp}' non trovato in $breakpoints.";
+  }
+}
+
+// Mixin responsive: max-width (fino a)
+@mixin respond-to-max($bp) {
+  @if map.has-key($breakpoints, $bp) {
+    @media (max-width: calc(map.get($breakpoints, $bp) - 0.02px)) {
+      @content;
+    }
+  }
+
+  @else {
+    @warn "Breakpoint '#{$bp}' non trovato in $breakpoints.";
+  }
+}

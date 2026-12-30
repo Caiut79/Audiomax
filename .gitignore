@@ -56,3 +56,7 @@ Thumbs.db
 /desktop/web
 /desktop/release
 /desktop/dist
+
+# Script Supabase di preparazione account: contengono email e password
+# provvisorie in chiaro. Restano in locale e non vanno pubblicati sul repo.
+supabase/FASE-A*.sql
