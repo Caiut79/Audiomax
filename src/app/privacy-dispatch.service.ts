@@ -196,14 +196,18 @@ export class PrivacyDispatchService {
       return '';
     }
 
-    if (/^https?:\/\//i.test(normalized)) {
-      return normalized;
+    const withoutScheme = normalized.replace(/^https?:\/\//i, '');
+
+    // Un indirizzo di rete locale non ha certificati validi: se l'utente scrive
+    // "https://localhost:4300" (o il browser aggiunge https) il link non si
+    // aprirebbe mai, con l'errore "Il sito non può fornire una connessione
+    // protetta". Perciò per host locali/LAN forziamo sempre http.
+    if (this.looksLikeLocalOrLan(withoutScheme)) {
+      return `http://${withoutScheme}`;
     }
 
-    // Se l'utente salva "localhost:4200" o "192.168.x.x:4200" senza schema,
-    // forziamo http per evitare che il browser tenti https e fallisca con SSL.
-    if (this.looksLikeLocalOrLan(normalized)) {
-      return `http://${normalized}`;
+    if (/^https?:\/\//i.test(normalized)) {
+      return normalized;
     }
 
     // Per domini pubblici senza schema preferiamo https.
@@ -221,14 +225,39 @@ export class PrivacyDispatchService {
   }
 
   private looksLikeLocalOrLan(value: string): boolean {
-    const normalized = value.trim().toLowerCase();
+    const raw = (value ?? '').trim().toLowerCase().replace(/^https?:\/\//i, '');
+    if (!raw) {
+      return false;
+    }
+
+    // Estraiamo l'host senza porta con il parser del browser; se l'input non è
+    // un URL valido ripieghiamo su un taglio manuale.
+    let host = raw;
+    try {
+      host = new URL(`http://${raw}`).hostname;
+    } catch {
+      host = raw.replace(/\/.*$/, '').replace(/:\d+$/, '');
+    }
+
     return (
-      normalized.startsWith('localhost') ||
-      normalized.startsWith('0.0.0.0') ||
-      normalized.startsWith('127.') ||
-      normalized.startsWith('192.168.') ||
-      normalized.startsWith('10.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(normalized)
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      // Nomi Bonjour/mDNS (.local) e nomi macchina senza dominio (es. "macbook"):
+      // non sono raggiungibili in https.
+      host.endsWith('.local') ||
+      !host.includes('.') ||
+      // Intervalli di rete privata e link-local.
+      host.startsWith('127.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('10.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(host) ||
+      host.startsWith('fe80:') ||
+      /^f[cd][0-9a-f]{2}:/.test(host)
     );
   }
 

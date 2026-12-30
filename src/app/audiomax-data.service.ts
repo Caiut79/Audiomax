@@ -1076,21 +1076,6 @@ export class AudiomaxDataService implements OnDestroy {
   }
 
   /**
-   * Salva un contatto attendendo la persistenza remota su Supabase.
-   * La pagina pubblica privacy usa questo metodo perché, se il cliente apre il
-   * link da iPhone, il browser può chiudere la pagina subito dopo la conferma:
-   * in quel caso un sync "fire-and-forget" rischia di non completarsi.
-   */
-  async saveClientAndWait(record: ClientRecord): Promise<void> {
-    const exists = this.clients().some((item) => item.id === record.id);
-    this.clients.update((items) =>
-      exists ? items.map((item) => (item.id === record.id ? record : item)) : [record, ...items],
-    );
-
-    await this.saveRemoteRecord('client', record);
-  }
-
-  /**
    * Ricarica lo stato remoto su richiesta. Utile quando un altro dispositivo
    * aggiorna Supabase e il gestionale aperto deve recepire il nuovo stato.
    */
@@ -1102,29 +1087,65 @@ export class AudiomaxDataService implements OnDestroy {
   }
 
   /**
-   * Recupera un singolo contatto direttamente da Supabase senza sessione.
-   * Serve alla pagina pubblica dei consensi: il cliente apre il link da un
-   * dispositivo diverso dal gestionale, dove i dati locali non sono presenti.
+   * Recupera un singolo contatto per la pagina pubblica dei consensi.
+   * Passa dalla RPC `app_public_consent_get`: il link è un "capability URL" e
+   * il token segreto viene verificato lato server. Serve perché dopo la FASE B
+   * la chiave pubblica (anon) non ha più accesso diretto alle tabelle dati.
    */
-  async fetchClientForPublicConsent(clientId: string): Promise<ClientRecord | null> {
+  async fetchClientForPublicConsent(
+    clientId: string,
+    secret: string,
+  ): Promise<ClientRecord | null> {
     const client = this.supabase.client;
     if (!client || !clientId) {
       return null;
     }
 
-    const { data, error } = await client
-      .from(supabaseConfig.tables.clients)
-      .select(
-        'id, name, phone, email, city, address, segment, preferred_contact, notes, favorite_brands, last_contact, status, privacy_profile',
-      )
-      .eq('id', clientId)
-      .maybeSingle();
+    const { data, error } = await client.rpc('app_public_consent_get', {
+      p_client_id: clientId,
+      p_secret: secret,
+    });
 
-    if (error || !data) {
+    const payload = (data ?? null) as { ok?: boolean; client?: ClientRow } | null;
+    if (error || !payload?.ok || !payload.client) {
       return null;
     }
 
-    return this.mapClientRow(data as ClientRow);
+    return this.mapClientRow(payload.client);
+  }
+
+  /**
+   * Registra i consensi (o la revoca) provenienti dal link pubblico.
+   * Il token e la scadenza sono verificati lato server e viene aggiornato SOLO
+   * il profilo privacy. Lancia un errore se la scrittura non riesce, così la
+   * pagina pubblica può mostrare un messaggio reale invece di un falso successo.
+   */
+  async submitPublicConsent(
+    clientId: string,
+    secret: string,
+    privacyProfile: ClientPrivacyProfile,
+  ): Promise<void> {
+    const client = this.supabase.client;
+    if (!client || !clientId) {
+      throw new Error('Supabase non configurato.');
+    }
+
+    const { data, error } = await client.rpc('app_public_consent_submit', {
+      p_client_id: clientId,
+      p_secret: secret,
+      p_profile: privacyProfile,
+    });
+
+    const payload = (data ?? null) as { ok?: boolean; error?: string } | null;
+    if (error || !payload?.ok) {
+      throw new Error(payload?.error || error?.message || 'Salvataggio non riuscito.');
+    }
+
+    // Allineiamo anche lo stato locale, se il contatto è presente (es. test dal
+    // gestionale): così l'interfaccia mostra subito lo stato aggiornato.
+    this.clients.update((items) =>
+      items.map((item) => (item.id === clientId ? { ...item, privacyProfile } : item)),
+    );
   }
 
   deleteClient(id: string): void {

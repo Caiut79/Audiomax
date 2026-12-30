@@ -14,7 +14,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { map } from 'rxjs';
 
 import { AudiomaxDataService } from './audiomax-data.service';
-import { ClientRecord } from './crm-runtime-data';
+import { ClientPrivacyProfile, ClientRecord } from './crm-runtime-data';
 import { PrivacyDocumentService } from './privacy-document.service';
 
 @Component({
@@ -226,21 +226,22 @@ export class PrivacyConsentPageComponent {
     // direttamente da Supabase con le credenziali pubbliche.
     effect(() => {
       const clientId = this.clientId();
+      const secret = this.linkSecret();
       if (!clientId || this.data.clients().some((item) => item.id === clientId)) {
         return;
       }
-      void this.caricaContattoRemoto(clientId);
+      void this.caricaContattoRemoto(clientId, secret);
     });
   }
 
-  private async caricaContattoRemoto(clientId: string): Promise<void> {
+  private async caricaContattoRemoto(clientId: string, secret: string): Promise<void> {
     if (this.remoteClient()?.id === clientId) {
       return;
     }
 
     this.caricamentoContatto.set(true);
     try {
-      const remoto = await this.data.fetchClientForPublicConsent(clientId);
+      const remoto = await this.data.fetchClientForPublicConsent(clientId, secret);
       this.remoteClient.set(remoto);
     } finally {
       this.caricamentoContatto.set(false);
@@ -536,7 +537,7 @@ export class PrivacyConsentPageComponent {
         },
       };
 
-      await this.data.saveClientAndWait(clientAggiornato);
+      await this.data.submitPublicConsent(client.id, this.linkSecret(), clientAggiornato.privacyProfile);
       this.remoteClient.set(clientAggiornato);
 
       await this.preparaConsegnaPdf(pdfDataUrl, nomeFile);
@@ -660,9 +661,9 @@ export class PrivacyConsentPageComponent {
   }
 
   /** Revoca tutti i consensi opzionali (la base contrattuale resta invariata). */
-  protected rejectConsents(): void {
+  protected async rejectConsents(): Promise<void> {
     const client = this.client();
-    if (!client) {
+    if (!client || this.linkNonValido()) {
       return;
     }
 
@@ -671,40 +672,44 @@ export class PrivacyConsentPageComponent {
     this.whatsappMarketing.set(false);
     this.fidelityProfiling.set(false);
 
-    this.data.updateClient({
-      ...client,
-      privacyProfile: {
-        ...client.privacyProfile,
-        remoteConsentStatus: 'revocato',
-        emailMarketing: { granted: false, grantedAt: null, channel: null },
-        whatsappMarketing: { granted: false, grantedAt: null, channel: null },
-        fidelityProfiling: { granted: false, grantedAt: null, channel: null },
-        audit: [
-          {
-            id: this.generaId('privacy-audit'),
-            action: 'consenso-revocato',
-            detail: 'Cliente ha revocato i consensi opzionali dal link remoto.',
-            operator: 'Portale consenso',
-            channel: 'link-remoto',
-            createdAt: timestamp,
-          },
-          ...client.privacyProfile.audit,
-        ],
-        archive: [
-          {
-            id: this.generaId('privacy-archive'),
-            type: 'revoca-consenso',
-            title: 'Revoca remota consensi opzionali',
-            status: 'revocato',
-            channel: 'link-remoto',
-            url: client.privacyProfile.remoteConsentUrl,
-            createdAt: timestamp,
-          },
-          ...client.privacyProfile.archive,
-        ],
-      },
-    });
+    const privacyProfile: ClientPrivacyProfile = {
+      ...client.privacyProfile,
+      remoteConsentStatus: 'revocato',
+      emailMarketing: { granted: false, grantedAt: null, channel: null },
+      whatsappMarketing: { granted: false, grantedAt: null, channel: null },
+      fidelityProfiling: { granted: false, grantedAt: null, channel: null },
+      audit: [
+        {
+          id: this.generaId('privacy-audit'),
+          action: 'consenso-revocato',
+          detail: 'Cliente ha revocato i consensi opzionali dal link remoto.',
+          operator: 'Portale consenso',
+          channel: 'link-remoto',
+          createdAt: timestamp,
+        },
+        ...client.privacyProfile.audit,
+      ],
+      archive: [
+        {
+          id: this.generaId('privacy-archive'),
+          type: 'revoca-consenso',
+          title: 'Revoca remota consensi opzionali',
+          status: 'revocato',
+          channel: 'link-remoto',
+          url: client.privacyProfile.remoteConsentUrl,
+          createdAt: timestamp,
+        },
+        ...client.privacyProfile.archive,
+      ],
+    };
 
-    this.messaggio.set('Consensi opzionali revocati.');
+    try {
+      await this.data.submitPublicConsent(client.id, this.linkSecret(), privacyProfile);
+      this.remoteClient.set({ ...client, privacyProfile });
+      this.messaggio.set('Consensi opzionali revocati.');
+    } catch (error) {
+      console.error('[PrivacyConsentPage] rejectConsents fallita:', error);
+      this.messaggio.set('Non è stato possibile registrare la revoca. Riprova.');
+    }
   }
 }
